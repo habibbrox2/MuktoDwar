@@ -19,6 +19,7 @@ import { SecretStore } from './security/secret-store.js';
 import { AdminSessionStore } from './security/auth.js';
 import { assertLoopbackBind, isAllowedHostHeader } from './security/localhost.js';
 import { registerPublicRoutes } from './api/routes.js';
+import { registerAnthropicRoutes } from './api/anthropic.js';
 import { registerAdminRoutes } from './api/admin.js';
 import { redactRequestSummary, redactValue } from './security/redact.js';
 import { moduleDirectory } from './module-dir.js';
@@ -188,10 +189,13 @@ export async function buildApp(deps: AppDependencies): Promise<GatewayApp> {
     }
     if (rateClass === null) return;
 
-    const decision = rateLimiter.take(
-      rateClass,
-      clientKeyFor(request.ip, extractBearerToken(request.headers.authorization)),
-    );
+    // Bucket per credential when one is presented, so a runaway client cannot
+    // spend another client's budget. `x-api-key` is included because the
+    // Anthropic surface authenticates with it.
+    const presented =
+      extractBearerToken(request.headers.authorization) ??
+      (typeof request.headers['x-api-key'] === 'string' ? request.headers['x-api-key'] : null);
+    const decision = rateLimiter.take(rateClass, clientKeyFor(request.ip, presented));
     if (decision.allowed) {
       reply.header('x-ratelimit-limit', String(decision.limit));
       reply.header('x-ratelimit-remaining', String(decision.remaining));
@@ -262,6 +266,18 @@ export async function buildApp(deps: AppDependencies): Promise<GatewayApp> {
   });
 
   await registerPublicRoutes(app, {
+    getConfig: () => deps.configStore.get(),
+    getRouter: currentRouter,
+    secrets: deps.secrets,
+    metrics,
+  });
+
+  // The Anthropic-compatible surface. Claude Code and the Anthropic SDKs speak
+  // `POST /v1/messages`; translating it here is what lets those tools run on
+  // the free models this gateway is allowed to use. It is registered after the
+  // public routes so the two surfaces share the same auth, rate limit, router
+  // and metrics.
+  await registerAnthropicRoutes(app, {
     getConfig: () => deps.configStore.get(),
     getRouter: currentRouter,
     secrets: deps.secrets,

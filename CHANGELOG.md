@@ -6,6 +6,49 @@ All notable changes to MuktoDwar are recorded here. The format follows
 
 Upgrade notes live in [`docs/upgrade.md`](docs/upgrade.md).
 
+## [1.3.0] — 2026-12-27
+
+Coding harnesses, and the protocol one of them actually speaks.
+
+### Added
+
+- **`POST /v1/messages` — the Anthropic Messages API.** Claude Code and the
+  Anthropic SDKs cannot talk to an OpenAI-compatible endpoint; they speak
+  Anthropic's protocol. The gateway now serves it and translates both ways onto
+  the same router, free allowlist, health tracker and analytics, so a coding
+  agent runs on the free models the operator allowed rather than on a paid one.
+  - `system` as a string or a block array;
+  - `text`, `image`, `tool_use` and `tool_result` blocks;
+  - `tools` / `tool_choice` (`auto`, `any`, `tool`, `none`);
+  - `stop_sequences`, `max_tokens`, `temperature`, `top_p`, `top_k`;
+  - `stop_reason` in `end_turn` / `max_tokens` / `tool_use` / `refusal`;
+  - streaming translated into `message_start`…`message_stop` with exactly one
+    `message_stop` and the same backpressure and idle-timeout guarantees as the
+    OpenAI stream.
+- **`POST /v1/messages/count_tokens`** — a character-based estimate that never
+  calls a provider, labelled with `x-muktodwar-estimate: character-count`.
+- **`x-api-key` authentication** on every `/v1` route, because the Anthropic
+  ecosystem sends that header instead of `Authorization: Bearer`. Same token,
+  same constant-time comparison, and the rate limiter buckets on it too.
+- **A Harnesses tab in the console.** One card each for Claude Code (PowerShell
+  and bash), Codex CLI and any OpenAI-compatible client, generated with the
+  real port and a placeholder token that only **Reveal token** replaces.
+- `docs/harnesses.md` — setup, the translation table, what is deliberately lost,
+  and the failure modes an agent loop actually produces.
+
+### Notes on the translation
+
+- A model id that is not on the free allowlist — every id Claude Code sends — is
+  mapped to the router's default choice. That mapping cannot widen the
+  allowlist: the router still refuses anything not explicitly marked free.
+- `thinking`, `redacted_thinking`, `document` blocks and prompt-cache markers
+  are dropped rather than rejected, so a session keeps running.
+- A tool call is delivered as one complete `tool_use` block instead of streamed
+  `input_json_delta` fragments. Reassembling partial JSON on the client is a
+  class of bug worth more than the milliseconds it saves.
+- Codex needs `wire_api = "chat"`: the gateway's `/v1/responses` is
+  non-streaming, so the Responses wire protocol would stall a harness.
+
 ## [1.2.0] — 2026-12-27
 
 A security and architecture release. The gateway's guarantees are unchanged —

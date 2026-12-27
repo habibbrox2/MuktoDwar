@@ -7,7 +7,7 @@ Two credentials are in play and they are not interchangeable:
 
 | Credential | Used by | Header |
 | --- | --- | --- |
-| **Gateway token** | OpenAI-compatible clients (`/v1/*`) | `Authorization: Bearer <token>` |
+| **Gateway token** | OpenAI-compatible clients (`/v1/*`) | `Authorization: Bearer <token>`, or `x-api-key: <token>` |
 | **Administrator token** | the console and `/admin/*` | `Authorization: Bearer <token>`, or the `muktodwar_session` cookie |
 
 Errors use the OpenAI shape, whatever the surface:
@@ -125,6 +125,93 @@ is translated to a chat completion, served, and translated back, including
 `/v1/completions`, `/v1/moderations`, `/v1/models/{id}` and `/v1/audio/*` return
 `404` with a message naming the surface. A stub that returns a plausible-looking
 empty result would be a false compatibility claim.
+
+---
+
+## Anthropic Messages surface
+
+Claude Code and the Anthropic SDKs speak this protocol instead of OpenAI's. The
+gateway translates it onto the same router, allowlist and keys, so a harness
+runs on free models rather than on a paid one.
+
+The credential is the same **gateway token**, sent as `x-api-key` or
+`Authorization: Bearer`. Errors here are Anthropic-shaped:
+
+```json
+{ "type": "error", "error": { "type": "not_found_error", "message": "…" } }
+```
+
+### `POST /v1/messages`
+
+```bash
+curl http://127.0.0.1:8787/v1/messages \
+  -H "x-api-key: $GATEWAY_TOKEN" \
+  -H "content-type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{"model":"claude-sonnet-4-5-20250929","max_tokens":256,
+       "system":"be brief",
+       "messages":[{"role":"user","content":"hello"}]}'
+```
+
+```json
+{
+  "id": "msg_ec9166fdb1b44e9ba1603eac",
+  "type": "message",
+  "role": "assistant",
+  "model": "llama-3.3-70b-versatile",
+  "content": [{ "type": "text", "text": "Hello — how can I help?" }],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": { "input_tokens": 21, "output_tokens": 7 }
+}
+```
+
+Accepted request fields: `model`, `messages`, `system` (string or block array),
+`max_tokens`, `temperature`, `top_p`, `top_k`, `stop_sequences`, `stream`,
+`tools`, `tool_choice`, `metadata`.
+
+**Model names.** An id that is on the free allowlist passes through. Any other
+id — which is every id Claude Code sends — becomes the router's default choice.
+That mapping can only select a model you allowlisted and marked free; it cannot
+widen the allowlist or reach a paid model.
+
+**Blocks.** `text`, `image` (base64 → data URL), `tool_use` (→ assistant
+`tool_calls`) and `tool_result` (→ `role: "tool"`) are translated.
+`thinking`, `redacted_thinking`, `document` and prompt-cache markers are
+dropped rather than rejected, so a session keeps running.
+
+**Streaming.** `"stream": true` emits Anthropic events, in order, with exactly
+one `message_stop`:
+
+```
+event: message_start
+event: ping
+event: content_block_start      {"content_block":{"type":"text","text":""}}
+event: content_block_delta      {"delta":{"type":"text_delta","text":"Look"}}
+event: content_block_stop
+event: content_block_start      {"content_block":{"type":"tool_use", …}}
+event: content_block_delta      {"delta":{"type":"input_json_delta","partial_json":"{…}"}}
+event: content_block_stop
+event: message_delta            {"delta":{"stop_reason":"tool_use"}}
+event: message_stop
+```
+
+A tool call is delivered as one complete `tool_use` block. Text streams token by
+token; tool input does not, deliberately.
+
+`stop_reason` is `end_turn`, `max_tokens`, `tool_use` or `refusal`.
+
+### `POST /v1/messages/count_tokens`
+
+Returns `{ "input_tokens": N }` from a character-based estimate, without calling
+a provider. The response carries `x-muktodwar-estimate: character-count` so the
+figure is never mistaken for a measurement.
+
+### Not implemented
+
+`POST /v1/messages/batches`, the Files API, and streaming `input_json_delta`
+fragments. The batch and file surfaces have no meaning for a loopback gateway
+that stores nothing.
 
 ---
 

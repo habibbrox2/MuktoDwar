@@ -211,6 +211,7 @@ async function lockConsole() {
     if (input) input.value = TOKEN_PLACEHOLDER;
   }
   updateSnippets();
+  renderHarnesses();
   $('console').hidden = true;
   $('gate').hidden = false;
   $('token').focus();
@@ -447,6 +448,9 @@ for (const tab of tabs) {
     }
     if (name === 'diagnostics') {
       runDiagnostics();
+    }
+    if (name === 'harnesses') {
+      renderHarnesses();
     }
   });
   tab.addEventListener('keydown', (event) => {
@@ -832,6 +836,91 @@ $('pg-cancel')?.addEventListener('click', () => {
 $('pg-clear')?.addEventListener('click', () => {
   $('pg-message').value = '';
   $('pg-output').textContent = '';
+});
+
+/* ------------------------------------------------------------------ *
+ * Harnesses
+ * ------------------------------------------------------------------ */
+
+/**
+ * Build the harness setup blocks.
+ *
+ * The base URL and the token are the only moving parts, so every block is
+ * generated rather than hand-written in the HTML: a copy button can never
+ * hand out a stale port, and the token stays a placeholder until the operator
+ * reveals it.
+ */
+function renderHarnesses() {
+  const origin = window.location.origin || 'http://127.0.0.1:8787';
+  const host = origin.replace(/^https?:\/\//, '').replace(/\/v1$/, '');
+  const token = revealedGatewayToken || TOKEN_PLACEHOLDER;
+  const set = (id, text) => {
+    const node = $(id);
+    if (node) node.textContent = text;
+  };
+
+  set(
+    'hn-claude-ps',
+    [
+      `$env:ANTHROPIC_BASE_URL = "http://${host}"`,
+      `$env:ANTHROPIC_AUTH_TOKEN = "${token}"`,
+      '# optional: pin one allowlisted model instead of letting the router choose',
+      '# $env:ANTHROPIC_MODEL = "mukto-auto/free"',
+      'claude',
+    ].join('\n'),
+  );
+
+  set(
+    'hn-claude-sh',
+    [
+      `export ANTHROPIC_BASE_URL="http://${host}"`,
+      `export ANTHROPIC_AUTH_TOKEN="${token}"`,
+      'claude',
+    ].join('\n'),
+  );
+
+  set(
+    'hn-codex',
+    [
+      'model = "mukto-auto/free"',
+      'model_provider = "muktodwar"',
+      '',
+      '[model_providers.muktodwar]',
+      'name = "MuktoDwar"',
+      `base_url = "${origin}/v1"`,
+      'env_key = "MUKTODWAR_TOKEN"',
+      'wire_api = "chat"',
+      '',
+      '# then, in the shell that launches Codex:',
+      `#   $env:MUKTODWAR_TOKEN = "${token}"`,
+      '#   codex',
+    ].join('\n'),
+  );
+
+  set(
+    'hn-openai',
+    [
+      `OPENAI_BASE_URL="${origin}/v1"`,
+      `OPENAI_API_KEY="${token}"`,
+      'OPENAI_MODEL="mukto-auto/free"',
+    ].join('\n'),
+  );
+}
+
+$('hn-reveal')?.addEventListener('click', async () => {
+  try {
+    const token = await revealGatewayToken();
+    if (!token) {
+      toast('No gateway token is configured yet.', 'bad');
+      return;
+    }
+    // `renderHarnesses` reads `revealedGatewayToken`, which the call above has
+    // just populated, so every block is rebuilt with the real value.
+    renderHarnesses();
+    toast('Token revealed for this page.', 'ok');
+  } catch (error) {
+    toast(error.message, 'bad');
+  }
 });
 
 document.querySelectorAll('[data-copy]').forEach((btn) => {

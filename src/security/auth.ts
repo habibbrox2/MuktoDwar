@@ -129,6 +129,24 @@ export function extractBearerToken(header: string | undefined): string | null {
 }
 
 /**
+ * Extract the gateway credential from a request.
+ *
+ * The OpenAI ecosystem sends `Authorization: Bearer`. The Anthropic ecosystem
+ * — Claude Code, the Anthropic SDKs — sends `x-api-key`. Both are accepted on
+ * every `/v1` route so a client does not have to be rewritten to talk to the
+ * gateway, and both are compared the same constant-time way.
+ */
+export function extractGatewayCredential(request: FastifyRequest): string | null {
+  const bearer = extractBearerToken(request.headers.authorization);
+  if (bearer !== null) return bearer;
+  const header = request.headers['x-api-key'];
+  const value = Array.isArray(header) ? header[0] : header;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
  * Resolve the gateway token from the secret store.
  *
  * The token is read from the store on each call so that a rotated token
@@ -154,9 +172,12 @@ export async function assertGatewayToken(
   request: FastifyRequest,
   secrets: SecretStore,
 ): Promise<void> {
-  const presented = extractBearerToken(request.headers.authorization);
+  const presented = extractGatewayCredential(request);
   if (!presented) {
-    throw new AuthError('missing_token', 'A bearer token is required.');
+    throw new AuthError(
+      'missing_token',
+      'A gateway token is required, as `Authorization: Bearer <token>` or `x-api-key: <token>`.',
+    );
   }
   const expected = await resolveGatewayToken(secrets);
   if (!expected) {
