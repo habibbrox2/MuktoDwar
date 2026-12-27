@@ -11,6 +11,32 @@ import { z } from 'zod';
 /** Schema version, bumped when the persisted shape changes. */
 export const CONFIG_VERSION = 1;
 
+/**
+ * Model capabilities a model may declare.
+ *
+ * Declaring capabilities is optional and additive. A model that declares
+ * them is filtered strictly by the router; a model that declares none keeps
+ * the permissive behaviour an existing configuration relies on.
+ */
+export const modelCapabilitySchema = z.enum([
+  'chat',
+  'stream',
+  'embeddings',
+  'images',
+  'vision',
+  'audio',
+  'reasoning',
+  'tools',
+  'json-mode',
+]);
+
+export type ModelCapabilityName = z.infer<typeof modelCapabilitySchema>;
+
+/** Availability of a model, as the administrator recorded it. */
+export const modelStatusSchema = z.enum(['available', 'degraded', 'deprecated']);
+
+export type ModelStatus = z.infer<typeof modelStatusSchema>;
+
 /** Providers the gateway knows how to talk to. */
 export const providerKindSchema = z.enum([
   'gemini',
@@ -57,6 +83,15 @@ export const modelEntrySchema = z.object({
   maxOutputTokens: z.number().int().positive().max(1_000_000).optional(),
   /** Where the free status came from. */
   source: z.string().max(300).optional(),
+  /**
+   * What this model can do. Omitted means "not declared", which is treated as
+   * eligible for every route so that no existing allowlist loses a model.
+   */
+  capabilities: z.array(modelCapabilitySchema).max(9).optional(),
+  /** Lifecycle state. Defaults to available. */
+  status: modelStatusSchema.optional(),
+  /** When the free status was last confirmed, as an ISO date. */
+  lastVerifiedAt: z.string().max(40).optional(),
 });
 
 export type ModelEntry = z.infer<typeof modelEntrySchema>;

@@ -12,7 +12,7 @@ when a request fails.
 | Setting | Value | Where it comes from |
 |---|---|---|
 | **Base URL** | `http://127.0.0.1:8787/v1` | fixed; the gateway only binds to the loopback interface |
-| **API key** | your **gateway token** | the dashboard, **Tokens** tab |
+| **API key** | your **gateway token** | the dashboard, **Settings → Reveal** |
 | **Model** | `mukto-auto/free` | the gateway's own model id |
 
 ### `mukto-auto/free` is the one to use
@@ -45,7 +45,7 @@ curl http://127.0.0.1:8787/health
 ```
 
 ```json
-{ "status": "ok", "version": "1.1.4", "uptimeSeconds": 12, "providers": 1, "models": 22 }
+{ "status": "ok", "version": "1.2.0", "uptimeSeconds": 12, "providers": 1, "models": 22 }
 ```
 
 No token is needed for `/health`. If it does not answer, the gateway is
@@ -55,15 +55,23 @@ installed the desktop app.
 ## Step 2 — copy the gateway token
 
 Open the dashboard at <http://127.0.0.1:8787/>, sign in with the
-administrator token, and open the **Tokens** tab. The gateway token is
-shown there together with a ready-made cURL command.
+administrator token, and open the **Settings** tab.
+
+The token field shows the placeholder `<your-gateway-token>` rather than the
+token itself. Press **Reveal** next to it and the real value appears; that is
+the only moment the browser ever receives it (the route behind the button is
+`GET /admin/tokens/gateway/reveal`, authenticated and `no-store`). The
+ready-made snippets below the field fill in the real value once it is revealed.
 
 The same tab has a **Copy client config** button. Pick the format your
 client uses — JSON, OpenCode, Continue or an environment variable — and
 the configuration is copied with the endpoint, the token and the alias
 already filled in, so there is nothing left to type.
 
-If you rotate it, every client has to be updated with the new value.
+If you rotate it, every client has to be updated with the new value. The
+**API Playground** tab needs no token at all: it runs server-side through the
+administrator session, precisely so that experimenting never requires pasting a
+credential into a browser.
 
 ## Step 3 — list the models you may use
 
@@ -281,6 +289,26 @@ models:
 Agent mode, and the second entry gives the tab autocomplete a model of
 its own.
 
+### Claude Code and other agent harnesses
+
+An agent harness that accepts an OpenAI-compatible endpoint needs the same three
+settings. Set them as environment variables for the session that launches it:
+
+```powershell
+$env:OPENAI_BASE_URL = "http://127.0.0.1:8787/v1"
+$env:OPENAI_API_KEY  = $env:MUKTODWAR_GATEWAY_TOKEN
+```
+
+Two things to expect:
+
+- A harness that streams tool calls relies on the provider supporting them.
+  Groq, Gemini and SambaNova pass them through; check the **Diagnostics** panel,
+  which lists each provider's capability set.
+- A harness that retries aggressively will meet the gateway's `/v1` rate limit
+  before it meets a provider's. `429` with `Retry-After` is the gateway telling
+  your harness to slow down, not the provider refusing you. The console's
+  **Analytics** panel shows which one it was.
+
 ### Cline, Roo Code and other VS Code extensions
 
 Use the **OpenAI Compatible** provider:
@@ -359,7 +387,7 @@ GATEWAY_TOKEN=paste-your-gateway-token-here
 
 The token is a secret: it is stored encrypted with Windows DPAPI and it
 authorises every request the gateway makes on your behalf. Anyone who has
-it can spend your free quota. Rotate it from the **Tokens** tab if it
+it can spend your free quota. Rotate it from the **Settings** tab if it
 leaks; the old value stops working immediately.
 
 ---
@@ -368,7 +396,7 @@ leaks; the old value stops working immediately.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `401` with `invalid_api_key` | the token is wrong, missing or was rotated | copy the gateway token again from the **Tokens** tab |
+| `401` with `invalid_api_key` | the token is wrong, missing or was rotated | copy the gateway token again from **Settings → Reveal** |
 | `404` with `no_candidate` | the model is not allowlisted, or its provider is disabled | check `GET /v1/models`; enable the provider and allowlist the model. With `mukto-auto/free` this means the allowlist is empty |
 | `404` with `unknown_route` | the base URL is wrong | it must end in `/v1` |
 | `421` | the request came in with a foreign `Host` header | use `127.0.0.1`, not `localhost` or a hostname |
@@ -408,7 +436,9 @@ Two things are guaranteed on the way through:
 ## See also
 
 - [README](../README.md) — the full project overview
+- [docs/api.md](api.md) — every route, header and error code
+- [docs/troubleshooting.md](troubleshooting.md) — what each failure means
 - [docs/providers.md](providers.md) — which providers are verified free,
   and what the free limits are
-- The dashboard at <http://127.0.0.1:8787/> — **Tokens** and **API
-  Playground** tabs, where the snippets above are generated for you
+- The dashboard at <http://127.0.0.1:8787/> — **Settings** (reveal the token),
+  **API Playground** (test without a token), **Analytics** and **Diagnostics**

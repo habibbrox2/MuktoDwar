@@ -4,6 +4,10 @@
  * These routes are the contract that OpenCode, PHP clients and JavaScript
  * clients program against. They mirror the OpenAI Chat Completions API
  * closely enough that the official SDKs work unchanged.
+ *
+ * Every handler follows the same shape: authenticate, validate, route, and
+ * record one measurement. The measurement never contains prompt or response
+ * text — only counts, durations, identifiers and an error class.
  */
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -16,6 +20,13 @@ import { assertGatewayToken } from '../security/auth.js';
 import type { GatewayConfig } from '../config/schema.js';
 import { GATEWAY_VERSION } from '../version.js';
 import { registerSecretValue } from '../security/redact.js';
+import {
+  estimateCompletionTokens,
+  estimatePromptTokens,
+  MetricsRecorder,
+} from '../observability/metrics.js';
+import type { OutcomeClass, RouteClass } from '../observability/metrics.js';
+import { streamSse } from './sse.js';
 
 /** Schema for the chat completions request body. */
 const chatRequestSchema = z.object({
@@ -47,11 +58,35 @@ const chatRequestSchema = z.object({
   user: z.string().max(200).optional(),
 });
 
+/** Schema for an embedding request. */
+const embedRequestSchema = z.object({
+  model: z.string().max(200).optional(),
+  input: z.string().max(1_000_000),
+});
+
+/** Schema for an image request. */
+const imageRequestSchema = z.object({
+  prompt: z.string().max(1000),
+  size: z.enum(['256x256', '512x512', '1024x1024']).optional(),
+  model: z.string().max(100).optional(),
+});
+
+/** Schema for a Responses API request. */
+const responsesRequestSchema = z.object({
+  model: z.string().max(200),
+  instructions: z.string().max(4000),
+  input: z.string().max(10000),
+  temperature: z.number().min(0).max(2).optional(),
+  max_tokens: z.number().int().positive().max(1_000_000).optional(),
+  stream: z.boolean().optional(),
+});
+
 /** Dependencies of the public routes. */
 export interface PublicRouteDependencies {
   readonly getConfig: () => GatewayConfig;
   readonly getRouter: () => Router;
   readonly secrets: SecretStore;
+  readonly metrics: MetricsRecorder;
 }
 
 /** Convert a validation failure into an OpenAI-shaped error body. */
@@ -64,6 +99,51 @@ function validationErrorBody(error: z.ZodError): Record<string, unknown> {
       code: 'invalid_request',
     },
   };
+}
+
+/** The OpenAI-shaped authentication failure. */
+function unauthorizedBody(message: string): Record<string, unknown> {
+  return { error: { message, type: 'authentication_error', code: 'invalid_api_key' } };
+}
+
+/** Map an outcome onto the error class recorded in the metrics. */
+function classifyError(error: unknown): { outcome: OutcomeClass; category: string } {
+  if (error instanceof RoutingError) {
+    return { outcome: 'routing_error', category: error.code };
+  }
+  if (error instanceof ProviderError) {
+    return {
+      outcome: error.rateLimited ? 'rate_limited' : 'provider_error',
+      category: error.code ?? (error.authFailure ? 'auth_failure' : 'provider_error'),
+    };
+  }
+  const name = error instanceof Error ? error.name : 'unknown';
+  if (name === 'AbortError') return { outcome: 'cancelled', category: 'client_closed' };
+  return { outcome: 'internal_error', category: name.slice(0, 40) };
+}
+
+/** Extract the provider-reported usage block, when the provider sent one. */
+function reportedUsage(body: unknown): { prompt?: number; completion?: number } {
+  if (!body || typeof body !== 'object') return {};
+  const usage = (body as { usage?: { prompt_tokens?: unknown; completion_tokens?: unknown } }).usage;
+  if (!usage || typeof usage !== 'object') return {};
+  return {
+    ...(typeof usage.prompt_tokens === 'number' ? { prompt: usage.prompt_tokens } : {}),
+    ...(typeof usage.completion_tokens === 'number' ? { completion: usage.completion_tokens } : {}),
+  };
+}
+
+/** The text a completion produced, used only to estimate tokens. */
+function completionText(body: unknown): string {
+  if (!body || typeof body !== 'object') return '';
+  const choices = (body as { choices?: unknown }).choices;
+  if (!Array.isArray(choices)) return '';
+  let text = '';
+  for (const choice of choices) {
+    const content = (choice as { message?: { content?: unknown } })?.message?.content;
+    if (typeof content === 'string') text += content;
+  }
+  return text;
 }
 
 /** Register the public API routes. */
@@ -90,11 +170,6 @@ export async function registerPublicRoutes(
     };
   });
 
-  const embedRequestSchema = z.object({
-  model: z.string().max(200).optional(),
-  input: z.string().max(1_000_000),
-});
-
   /**
    * List the free models the gateway can serve.
    */
@@ -102,13 +177,7 @@ export async function registerPublicRoutes(
     try {
       await assertGatewayToken(request, deps.secrets);
     } catch (error) {
-      reply.code(401).send({
-        error: {
-          message: error instanceof Error ? error.message : 'Unauthorized.',
-          type: 'authentication_error',
-          code: 'invalid_api_key',
-        },
-      });
+      reply.code(401).send(unauthorizedBody(error instanceof Error ? error.message : 'Unauthorized.'));
       return;
     }
 
@@ -123,6 +192,7 @@ export async function registerPublicRoutes(
       // Expose the free status so clients can assert on it.
       free: true,
       verified: entry.model.verified,
+      ...(entry.model.capabilities ? { capabilities: entry.model.capabilities } : {}),
     }));
 
     // The gateway's own auto model comes first: it is the id a client can
@@ -135,12 +205,12 @@ export async function registerPublicRoutes(
         owned_by: 'muktodwar',
         free: true,
         verified: true,
+        capabilities: ['chat', 'stream'],
       });
     }
 
-    // The gateway's own auto model comes first: it is the id a client can
-    // be configured with once and keep using when the allowlist changes.
-    // The configured default follows, then the rest alphabetically.
+    // The configured default follows the auto model, then the rest
+    // alphabetically, so a client's model picker is stable and predictable.
     const defaultModel = config.routing.defaultModel;
     data.sort((a, b) => {
       if (a.id === GATEWAY_AUTO_MODEL) return -1;
@@ -160,13 +230,7 @@ export async function registerPublicRoutes(
     try {
       await assertGatewayToken(request, deps.secrets);
     } catch (error) {
-      reply.code(401).send({
-        error: {
-          message: error instanceof Error ? error.message : 'Unauthorized.',
-          type: 'authentication_error',
-          code: 'invalid_api_key',
-        },
-      });
+      reply.code(401).send(unauthorizedBody(error instanceof Error ? error.message : 'Unauthorized.'));
       return;
     }
 
@@ -181,8 +245,25 @@ export async function registerPublicRoutes(
     const config = deps.getConfig();
     const requestSignal = request.raw.signal ?? new AbortController().signal;
     const timeoutMs = config.gateway.requestTimeoutMs;
+    const startedAt = Date.now();
+
     try {
-      const { result } = await router.embed(body, { signal: requestSignal, timeoutMs });
+      const { result, candidate, trace } = await router.embed(body, { signal: requestSignal, timeoutMs });
+      deps.metrics.record({
+        route: 'embeddings',
+        requestedModel: body.model ?? '',
+        resolvedModel: candidate.model.id,
+        providerId: candidate.provider.id,
+        providerLabel: candidate.provider.label,
+        keyId: candidate.keyId,
+        stream: false,
+        outcome: 'success',
+        latencyMs: Date.now() - startedAt,
+        attempts: trace.attempts.length + 1,
+        decision: trace.decision,
+        estimatedPromptTokens: Math.ceil(body.input.length / 4),
+        reportedPromptTokens: result.usage.prompt_tokens,
+      });
 
       const payload = {
         object: 'embedding',
@@ -195,27 +276,14 @@ export async function registerPublicRoutes(
         })),
         usage: result.usage,
       };
+      reply.header('x-muktodwar-route', routeHeader(candidate.provider.id, candidate.model.id, trace.attempts.length));
       reply.send(payload);
     } catch (error) {
+      recordFailure(deps, 'embeddings', body.model, startedAt, false, error);
       if (reply.sent) return;
       sendError(reply, error);
     }
   });
-
-  const imageRequestSchema = z.object({
-  prompt: z.string().max(1000),
-  size: z.enum(['256x256', '512x512', '1024x1024']).optional(),
-  model: z.string().max(100).optional(),
-});
-
-  const responsesRequestSchema = z.object({
-    model: z.string().max(200),
-    instructions: z.string().max(4000),
-    input: z.string().max(10000),
-    temperature: z.number().min(0).max(2).optional(),
-    max_tokens: z.number().int().positive().max(1_000_000).optional(),
-    stream: z.boolean().optional(),
-});
 
   /**
    * Chat completions, streaming and non-streaming.
@@ -224,13 +292,7 @@ export async function registerPublicRoutes(
     try {
       await assertGatewayToken(request, deps.secrets);
     } catch (error) {
-      reply.code(401).send({
-        error: {
-          message: error instanceof Error ? error.message : 'Unauthorized.',
-          type: 'authentication_error',
-          code: 'invalid_api_key',
-        },
-      });
+      reply.code(401).send(unauthorizedBody(error instanceof Error ? error.message : 'Unauthorized.'));
       return;
     }
 
@@ -250,14 +312,64 @@ export async function registerPublicRoutes(
     // signal so the adapter never receives undefined.
     const requestSignal = request.raw.signal ?? new AbortController().signal;
     const timeoutMs = streaming ? config.gateway.streamTimeoutMs : config.gateway.requestTimeoutMs;
+    const startedAt = Date.now();
+    const promptTokens = estimatePromptTokens(body.messages);
 
     try {
       if (streaming) {
-        await streamCompletion(reply, router, body, requestSignal, timeoutMs, config);
-      } else {
-        await completeOnce(reply, router, body, requestSignal, timeoutMs);
+        const { result, candidate, trace } = await router.stream(body, { signal: requestSignal, timeoutMs });
+        reply.header('x-muktodwar-route', routeHeader(candidate.provider.id, candidate.model.id, trace.attempts.length));
+        const outcome = await streamSse(reply, result, {
+          signal: requestSignal,
+          idleTimeoutMs: config.gateway.streamIdleTimeoutMs,
+        });
+        deps.metrics.record({
+          route: 'chat',
+          requestedModel: body.model ?? '',
+          resolvedModel: candidate.model.id,
+          providerId: candidate.provider.id,
+          providerLabel: candidate.provider.label,
+          keyId: candidate.keyId,
+          stream: true,
+          outcome: outcome.aborted ? 'cancelled' : outcome.failed ? 'provider_error' : 'success',
+          latencyMs: Date.now() - startedAt,
+          attempts: trace.attempts.length + 1,
+          decision: trace.decision,
+          estimatedPromptTokens: promptTokens,
+          autoRouted: trace.auto,
+          ...(outcome.failed ? { errorCategory: 'stream_interrupted' } : {}),
+        });
+        return;
       }
+
+      const { result, candidate, trace } = await router.complete(body, { signal: requestSignal, timeoutMs });
+
+      // Rewrite the model id to the one actually served, so clients see the
+      // upstream model rather than an alias.
+      const payload = { ...result.body, model: candidate.model.id };
+      const usage = reportedUsage(result.body);
+      deps.metrics.record({
+        route: 'chat',
+        requestedModel: body.model ?? '',
+        resolvedModel: candidate.model.id,
+        providerId: candidate.provider.id,
+        providerLabel: candidate.provider.label,
+        keyId: candidate.keyId,
+        stream: false,
+        outcome: 'success',
+        latencyMs: Date.now() - startedAt,
+        attempts: trace.attempts.length + 1,
+        decision: trace.decision,
+        estimatedPromptTokens: promptTokens,
+        estimatedCompletionTokens: estimateCompletionTokens(completionText(result.body)),
+        ...(usage.prompt === undefined ? {} : { reportedPromptTokens: usage.prompt }),
+        ...(usage.completion === undefined ? {} : { reportedCompletionTokens: usage.completion }),
+        autoRouted: trace.auto,
+      });
+      reply.header('x-muktodwar-route', routeHeader(candidate.provider.id, candidate.model.id, trace.attempts.length));
+      reply.send(payload);
     } catch (error) {
+      recordFailure(deps, 'chat', body.model, startedAt, streaming, error);
       if (reply.sent) return;
       sendError(reply, error);
     }
@@ -270,13 +382,7 @@ export async function registerPublicRoutes(
     try {
       await assertGatewayToken(request, deps.secrets);
     } catch (error) {
-      reply.code(401).send({
-        error: {
-          message: error instanceof Error ? error.message : 'Unauthorized.',
-          type: 'authentication_error',
-          code: 'invalid_api_key',
-        },
-      });
+      reply.code(401).send(unauthorizedBody(error instanceof Error ? error.message : 'Unauthorized.'));
       return;
     }
 
@@ -291,9 +397,27 @@ export async function registerPublicRoutes(
     const config = deps.getConfig();
     const requestSignal = request.raw.signal ?? new AbortController().signal;
     const timeoutMs = config.gateway.requestTimeoutMs;
+    const startedAt = Date.now();
 
     try {
-      const { result } = await router.imageGenerate(body, { signal: requestSignal, timeoutMs });
+      const { result, candidate, trace } = await router.imageGenerate(body, {
+        signal: requestSignal,
+        timeoutMs,
+      });
+      deps.metrics.record({
+        route: 'images',
+        requestedModel: body.model ?? '',
+        resolvedModel: candidate.model.id,
+        providerId: candidate.provider.id,
+        providerLabel: candidate.provider.label,
+        keyId: candidate.keyId,
+        stream: false,
+        outcome: 'success',
+        latencyMs: Date.now() - startedAt,
+        attempts: trace.attempts.length + 1,
+        decision: trace.decision,
+        estimatedPromptTokens: Math.ceil(body.prompt.length / 4),
+      });
 
       const payload = {
         created: Math.floor(Date.now() / 1000),
@@ -303,27 +427,23 @@ export async function registerPublicRoutes(
           revised_prompt: result.revised_prompt,
         }],
       };
+      reply.header('x-muktodwar-route', routeHeader(candidate.provider.id, candidate.model.id, trace.attempts.length));
       reply.send(payload);
     } catch (error) {
+      recordFailure(deps, 'images', body.model, startedAt, false, error);
       if (reply.sent) return;
       sendError(reply, error);
     }
   });
 
   /**
-   * List model capabilities for the Responses API.
+   * Create a model response with the Responses API.
    */
   app.post('/v1/responses', async (request: FastifyRequest, reply: FastifyReply) => {
     try {
       await assertGatewayToken(request, deps.secrets);
     } catch (error) {
-      reply.code(401).send({
-        error: {
-          message: error instanceof Error ? error.message : 'Unauthorized.',
-          type: 'authentication_error',
-          code: 'invalid_api_key',
-        },
-      });
+      reply.code(401).send(unauthorizedBody(error instanceof Error ? error.message : 'Unauthorized.'));
       return;
     }
 
@@ -333,134 +453,84 @@ export async function registerPublicRoutes(
       return;
     }
 
-    const body = parsed.data as { model: string; instructions: string; input: string; temperature?: number; max_tokens?: number; stream?: boolean };
+    const body = parsed.data as {
+      model: string;
+      instructions: string;
+      input: string;
+      temperature?: number;
+      max_tokens?: number;
+      stream?: boolean;
+    };
     const router = deps.getRouter();
     const config = deps.getConfig();
     const requestSignal = request.raw.signal ?? new AbortController().signal;
     const timeoutMs = config.gateway.requestTimeoutMs;
+    const startedAt = Date.now();
 
     try {
-      const { result } = await router.responseCreate(body, { signal: requestSignal, timeoutMs });
-
+      const { result, candidate, trace } = await router.responseCreate(body, {
+        signal: requestSignal,
+        timeoutMs,
+      });
+      deps.metrics.record({
+        route: 'responses',
+        requestedModel: body.model,
+        resolvedModel: candidate.model.id,
+        providerId: candidate.provider.id,
+        providerLabel: candidate.provider.label,
+        keyId: candidate.keyId,
+        stream: false,
+        outcome: 'success',
+        latencyMs: Date.now() - startedAt,
+        attempts: trace.attempts.length + 1,
+        decision: trace.decision,
+        estimatedPromptTokens: Math.ceil((body.instructions.length + body.input.length) / 4),
+      });
+      reply.header('x-muktodwar-route', routeHeader(candidate.provider.id, candidate.model.id, trace.attempts.length));
       reply.send(result);
     } catch (error) {
+      recordFailure(deps, 'responses', body.model, startedAt, false, error);
       if (reply.sent) return;
       sendError(reply, error);
     }
   });
 }
 
-/** Perform a non-streaming completion and send the result. */
-async function completeOnce(
-  reply: FastifyReply,
-  router: Router,
-  body: ChatCompletionRequest,
-  signal: AbortSignal,
-  timeoutMs: number,
-): Promise<void> {
-  const { result, candidate } = await router.complete(body, { signal, timeoutMs });
-
-  // Rewrite the model id to the one actually served, so clients see the
-  // upstream model rather than an alias.
-  const payload = {
-    ...result.body,
-    model: candidate.model.id,
-  };
-  reply.send(payload);
+/** A compact, header-safe description of the route that served a request. */
+export function routeHeader(providerId: string, model: string, failedAttempts: number): string {
+  const safe = (value: string): string => value.replace(/[^A-Za-z0-9._/-]/g, '_').slice(0, 80);
+  return `${safe(providerId)}/${safe(model)};attempts=${failedAttempts + 1}`;
 }
 
-/**
- * Perform a streaming completion using Server-Sent Events.
- *
- * The upstream body is piped through without buffering the whole response.
- * The stream ends with the `[DONE]` sentinel that OpenAI clients expect.
- */
-async function streamCompletion(
-  reply: FastifyReply,
-  router: Router,
-  body: ChatCompletionRequest,
-  signal: AbortSignal,
-  timeoutMs: number,
-  config: GatewayConfig,
-): Promise<void> {
-  const { result } = await router.stream(body, { signal, timeoutMs });
-
-  // Hijack before writing, so Fastify hands over the raw socket and does
-  // not try to serialise a reply body of its own.
-  reply.hijack();
-  reply.raw.writeHead(200, {
-    'content-type': 'text/event-stream; charset=utf-8',
-    'cache-control': 'no-cache, no-transform',
-    connection: 'keep-alive',
-    // Tell nginx-style proxies not to buffer the stream.
-    'x-accel-buffering': 'no',
-  });
-
-  const write = (chunk: string): boolean => reply.raw.write(chunk);
-
-  // Forward upstream SSE frames verbatim. The upstream provider already
-  // speaks the OpenAI SSE dialect, so no re-encoding is needed.
-  const decoder = new TextDecoder();
-  let pending = '';
-
-  const iterator = result.body[Symbol.asyncIterator]();
-
-  const onClientGone = (): void => {
-    result.dispose();
-    void iterator.return?.(undefined);
-  };
-  reply.raw.once('close', onClientGone);
-
-  try {
-    for (;;) {
-      const next = await iterator.next();
-      if (next.done) break;
-      if (signal.aborted) break;
-      pending += decoder.decode(next.value as Uint8Array, { stream: true });
-
-      // Forward complete lines as they arrive, without waiting for the
-      // upstream response to finish.
-      const boundary = pending.lastIndexOf('\n');
-      if (boundary >= 0) {
-        const chunk = pending.slice(0, boundary + 1);
-        pending = pending.slice(boundary + 1);
-        if (!write(chunk)) {
-          await waitForDrain(reply.raw);
-        }
-      }
-    }
-
-    if (pending.length > 0 && !signal.aborted) {
-      write(pending);
-    }
-
-    // The OpenAI dialect ends the stream with a `[DONE]` sentinel. Some
-    // providers already send it; sending it twice is harmless for OpenAI
-    // clients, which stop at the first occurrence.
-    if (!signal.aborted) {
-      write('data: [DONE]\n\n');
-    }
-    reply.raw.end();
-  } catch (error) {
-    if (!signal.aborted) {
-      const message = error instanceof Error ? error.message : 'The stream failed.';
-      write(`data: ${JSON.stringify({ error: { message, type: 'upstream_error' } })}\n\n`);
-      write('data: [DONE]\n\n');
-    }
-    reply.raw.end();
-  } finally {
-    reply.raw.off('close', onClientGone);
-    result.dispose();
-  }
-
-  // Keep the config reference meaningful for future idle-timeout handling.
-  void config;
-}
-
-/** Wait for a writable stream to drain. */
-function waitForDrain(stream: NodeJS.WritableStream): Promise<void> {
-  return new Promise((resolve) => {
-    stream.once('drain', () => resolve());
+/** Record a failed request. */
+function recordFailure(
+  deps: PublicRouteDependencies,
+  route: RouteClass,
+  requestedModel: string | undefined,
+  startedAt: number,
+  stream: boolean,
+  error: unknown,
+): void {
+  const classification = classifyError(error);
+  const attempts = error instanceof RoutingError ? error.attempts : [];
+  // Attribute the failure to the last candidate that was actually tried, so
+  // the analytics ring answers "where did it go, and why did that fail"
+  // instead of staying empty for every failed request. The attempt's free-text
+  // reason is deliberately not copied: it is provider text, and the ring is
+  // documented as carrying no content.
+  const lastAttempt = attempts.at(-1);
+  deps.metrics.record({
+    route,
+    requestedModel: requestedModel ?? '',
+    stream,
+    outcome: classification.outcome,
+    latencyMs: Date.now() - startedAt,
+    attempts: attempts.length > 0 ? attempts.length : 1,
+    errorCategory: classification.category,
+    decision: `${classification.category} after ${attempts.length > 0 ? attempts.length : 1} attempt(s)`,
+    ...(lastAttempt
+      ? { providerId: lastAttempt.providerId, providerLabel: lastAttempt.providerId, resolvedModel: lastAttempt.model, keyId: lastAttempt.keyId }
+      : {}),
   });
 }
 

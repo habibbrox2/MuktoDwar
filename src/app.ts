@@ -22,6 +22,10 @@ import { registerPublicRoutes } from './api/routes.js';
 import { registerAdminRoutes } from './api/admin.js';
 import { redactRequestSummary, redactValue } from './security/redact.js';
 import { moduleDirectory } from './module-dir.js';
+import { MetricsRecorder } from './observability/metrics.js';
+import { RateLimiter } from './security/rate-limit.js';
+import { clientKeyFor } from './security/rate-limit.js';
+import { extractBearerToken } from './security/auth.js';
 
 /** Everything the application needs, injected so tests can substitute it. */
 export interface AppDependencies {
@@ -29,6 +33,14 @@ export interface AppDependencies {
   readonly secrets: SecretStore;
   readonly health: HealthTracker;
   readonly sessions: AdminSessionStore;
+  /** Usage metrics. Created on demand so existing callers stay valid. */
+  readonly metrics?: MetricsRecorder;
+  /** Shared rate limiter. Created on demand so existing callers stay valid. */
+  readonly rateLimiter?: RateLimiter;
+  /** Injected clock, for deterministic diagnostics in tests. */
+  readonly now?: () => number;
+  /** Injected transport, so a test never reaches the network. */
+  readonly diagnosticsFetcher?: typeof fetch;
 }
 
 /** The assembled application. */
@@ -38,6 +50,8 @@ export interface GatewayApp {
   readonly config: () => GatewayConfig;
   readonly health: HealthTracker;
   readonly sessions: AdminSessionStore;
+  readonly metrics: MetricsRecorder;
+  readonly rateLimiter: RateLimiter;
 }
 
 /** Locate the static UI directory. */
@@ -91,6 +105,8 @@ export async function buildApp(deps: AppDependencies): Promise<GatewayApp> {
 
   const health = deps.health;
   const sessions = deps.sessions;
+  const metrics = deps.metrics ?? new MetricsRecorder();
+  const rateLimiter = deps.rateLimiter ?? new RateLimiter();
 
   const router = new Router({
     config: deps.configStore.get(),
@@ -152,6 +168,84 @@ export async function buildApp(deps: AppDependencies): Promise<GatewayApp> {
   });
 
   /**
+   * Rate limit every metered route.
+   *
+   * The gateway is loopback-only, but loopback is shared with every other
+   * local process. Without a cap, one runaway client exhausts the free tier
+   * of every configured provider for the rest of the day.
+   *
+   * The token exchange is exempt here because its handler owns a stricter,
+   * lockout-aware bucket.
+   */
+  app.addHook('onRequest', async (request, reply) => {
+    const url = request.url;
+    if (url === '/admin/session') return;
+
+    let rateClass: string | null = null;
+    if (url.startsWith('/v1/')) rateClass = 'v1';
+    else if (url.startsWith('/admin/')) {
+      rateClass = request.method === 'GET' ? 'admin-read' : 'admin-write';
+    }
+    if (rateClass === null) return;
+
+    const decision = rateLimiter.take(
+      rateClass,
+      clientKeyFor(request.ip, extractBearerToken(request.headers.authorization)),
+    );
+    if (decision.allowed) {
+      reply.header('x-ratelimit-limit', String(decision.limit));
+      reply.header('x-ratelimit-remaining', String(decision.remaining));
+      return;
+    }
+
+    reply
+      .code(429)
+      .header('retry-after', String(decision.retryAfterSeconds))
+      .header('x-ratelimit-limit', String(decision.limit))
+      .header('x-ratelimit-remaining', '0')
+      .send({
+        error: {
+          message: `The gateway rate limit was reached. Retry in ${decision.retryAfterSeconds} second(s).`,
+          type: 'rate_limit_error',
+          code: 'rate_limited',
+        },
+      });
+  });
+
+  /**
+   * Security headers for everything the gateway serves.
+   *
+   * The console executes first-party module script from the same origin and
+   * nothing else, so a strict policy costs nothing and removes a whole class
+   * of injection risk.
+   */
+  app.addHook('onSend', async (request, reply, payload) => {
+    reply.header('x-content-type-options', 'nosniff');
+    reply.header('referrer-policy', 'no-referrer');
+    reply.header('x-frame-options', 'DENY');
+    reply.header('cross-origin-opener-policy', 'same-origin');
+    reply.header('cross-origin-resource-policy', 'same-origin');
+    if (request.url === '/' || request.url.startsWith('/ui/')) {
+      reply.header(
+        'content-security-policy',
+        [
+          "default-src 'self'",
+          "script-src 'self'",
+          "style-src 'self' 'unsafe-inline'",
+          "img-src 'self' data:",
+          "font-src 'self'",
+          "connect-src 'self'",
+          "form-action 'none'",
+          "frame-ancestors 'none'",
+          "base-uri 'none'",
+          "object-src 'none'",
+        ].join('; '),
+      );
+    }
+    return payload;
+  });
+
+  /**
    * Redact anything that reaches the log.
    */
   app.addHook('onResponse', async (request, reply) => {
@@ -171,6 +265,7 @@ export async function buildApp(deps: AppDependencies): Promise<GatewayApp> {
     getConfig: () => deps.configStore.get(),
     getRouter: currentRouter,
     secrets: deps.secrets,
+    metrics,
   });
 
   await registerAdminRoutes(app, {
@@ -179,6 +274,10 @@ export async function buildApp(deps: AppDependencies): Promise<GatewayApp> {
     secrets: deps.secrets,
     sessions,
     getRouter: currentRouter,
+    metrics,
+    rateLimiter,
+    ...(deps.now === undefined ? {} : { now: deps.now }),
+    ...(deps.diagnosticsFetcher === undefined ? {} : { diagnosticsFetcher: deps.diagnosticsFetcher }),
   });
 
   // Serve the admin UI shell from the same origin as the API.
@@ -223,5 +322,7 @@ export async function buildApp(deps: AppDependencies): Promise<GatewayApp> {
     config: () => deps.configStore.get(),
     health,
     sessions,
+    metrics,
+    rateLimiter,
   };
 }

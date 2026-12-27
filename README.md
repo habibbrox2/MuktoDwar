@@ -16,14 +16,10 @@ MuktoDwar is a local-only Node.js gateway that exposes an OpenAI-compatible API 
 
 1. Install and verify: `npm ci && npm run verify`
 2. Start: `npm start` (opens the dashboard automatically).
-3. On first run, the administrator token is printed once in the console. Use it to sign in.
+3. On first run, the administrator token is printed once in the console and written to a one-time file (`%LOCALAPPDATA%\LocalAIGateway\first-run-token.txt`, current-user only) that is deleted the moment you sign in. Use it to sign in.
 4. Add providers (Kilo and OpenCode are enabled by default; Cloudflare requires your account ID + API token).
 5. Allowlist free models, configure routing, and test via the API Playground.
 6. Rotate gateway/admin tokens from the Tokens page when needed.
-
-## Brand assets
-
-MuktoDwar uses the **Open Gateway** identity: a neon open door with connected routing nodes, on a dark navy canvas. See the complete [brand guide](docs/brand/muktodwar-brand-guide.md).
 
 ## Brand assets
 
@@ -54,7 +50,11 @@ npm run brand:build
 - 🆓 **Free-only** — every model must be **explicitly allowlisted** and marked free by you; a provider that needs no key is called anonymously, and there is no paid fallback.
 - 🔐 **Windows DPAPI secret storage** — API keys encrypted at rest with `CurrentUser` scope, **never** plaintext, fail-closed on any error.
 - 📡 **Streaming** — SSE with backpressure, streamed straight through without buffering the upstream response.
-- 🧪 **Tested** — 165 tests: unit, integration, security, routing, streaming, configuration.
+- 🧭 **Transparent routing** — `X-MuktoDwar-Route` on every response, and `GET /admin/routing/explain` lists every candidate with its score and every rejected one with the reason.
+- 📊 **Local analytics** — requests, outcomes, latency and routing decisions, with estimated and provider-reported tokens kept apart. No prompt or response text is retained.
+- 🩺 **Provider diagnostics** — one bounded model listing per provider: URL policy, credential, reachability, model visibility. Spends no prompt tokens.
+- 🎨 **Themeable console** — dark and light, keyboard reachable, reduced-motion aware, no remote assets.
+- 🧪 **Tested** — 267 tests: unit, integration, security, routing, streaming, configuration, analytics, transfer, redaction. Provider calls are stubbed; no test spends a real credit.
 
 ---
 
@@ -261,7 +261,20 @@ Set the provider to an **OpenAI-compatible** endpoint with base URL `http://127.
 | `POST` | `/v1/images/generations` | gateway token | image generation |
 | `POST` | `/v1/responses` | gateway token | Responses API (non-streaming) |
 | `GET` | `/` | none | administration UI |
+| `POST` | `/admin/session` | admin token | exchange for a session cookie |
+| `GET` | `/admin/status` | admin token or session | providers, models, health, version |
+| `PATCH` | `/admin/settings` | admin token or session | gateway and routing settings |
+| `GET` | `/admin/routing/explain` | admin token or session | why a request would go where |
+| `GET` | `/admin/analytics` | admin token or session | local counters and routing decisions |
+| `GET` | `/admin/diagnostics` | admin token or session | provider health, no prompt tokens |
+| `GET` | `/admin/config/export` | admin token or session | sanitised configuration, no secrets |
+| `POST` | `/admin/config/import` | admin token or session | merge an export, `dryRun` supported |
+| `GET` | `/admin/tokens/gateway/reveal` | admin token or session | gateway token, `no-store` |
 | `*` | `/admin/*` | admin token or session | configuration and key management |
+
+`/v1/*` and `/admin/*` are rate limited per client (20-request burst on `/v1`,
+refilling one per second) with `Retry-After` and `X-RateLimit-*` headers. The
+full reference is [docs/api.md](docs/api.md).
 
 Errors are OpenAI-shaped throughout:
 
@@ -276,31 +289,35 @@ A request for a model that is not allowlisted returns **404 `no_candidate`** *be
 ## Commands
 
 ```powershell
-npm run dev         # tsx watch, hot reload
-npm run build       # tsc -p tsconfig.build.json  → dist/
-npm start           # node dist/index.js
-npm run typecheck   # tsc --noEmit, strict
-npm test            # vitest run  (165 tests)
-npm run test:watch  # vitest watch
-npm run verify      # typecheck + test + build
+npm run dev           # tsx watch, hot reload
+npm run build         # tsc -p tsconfig.build.json  → dist/
+npm start             # node dist/index.js
+npm run lint          # tsc --noEmit, strictest settings
+npm run check:secrets # fails on a credential shape in the working tree
+npm test              # vitest run  (267 tests, 20 files)
+npm run test:watch    # vitest watch
+npm run audit         # npm audit on shipped dependencies
+npm run verify        # lint + secret scan + test + build + version check
 ```
 
-**Verified results** (2026-10-20, Windows 10 22H2, Node 26.9.0):
+`npm run verify` is what CI runs. Test evidence, from this repository:
 
-```
-Test Files  7 passed (7)
-     Tests  121 passed (121)
-```
+| Environment | Result |
+|---|---|
+| `windows-latest`, CI run [52084002344](https://github.com/habibbrox2/MuktoDwar/actions/runs/52084002344) | **267 passed**, 20 files — `npm run verify` plus the shipped-dependency audit |
+| Linux, Node 22 (development container) | 20 files, **258 passed**, 9 failed — all of them `dpapi.test.ts`, which needs real Windows DPAPI |
 
-| Suite | Tests | Covers |
-|---|---|---|
-| `dpapi` | 12 | round trip, corruption, missing PowerShell, timeout, malformed output, no secret in errors |
-| `secret-store` | 12 | no plaintext on disk, fail-closed, cache TTL/invalidation, batching |
-| `security` | 16 | loopback guard, Host header, origin, bearer, sessions, secret ids |
-| `redact` | 12 | credential patterns, registered values, nested structures |
-| `router` | 26 | free-only enforcement, priority, failover, cooldown, breaker, request shaping, upstream paths |
-| `api` | 25 | health, models, chat, SSE, embeddings, images, responses, 421 guard, admin auth |
-| `config` | 18 | validation, defaults, corruption, atomicity |
+| Suite | Covers |
+|---|---|
+| `dpapi` | round trip, corruption, missing PowerShell, timeout, malformed output, no secret in errors |
+| `secret-store` | no plaintext on disk, fail-closed, cache TTL/invalidation, batching |
+| `security`, `admin-security` | loopback guard, Host header, origin, bearer, sessions, CSP, no credential-bearing route, lockout, session revocation |
+| `redact`, `observability` | credential patterns, registered values, nested structures, redacted + rotated log sink, metrics carry no content |
+| `router`, `capabilities` | free-only enforcement, routing modes, failover, cooldown, breaker probe, capability filter, upstream paths |
+| `api` | health, models, chat, SSE, embeddings, images, responses, 421 guard, admin auth |
+| `safe-url`, `rate-limit` | SSRF policy, token buckets, penalty lockout |
+| `config`, `config-transfer` | validation, defaults, corruption recovery, atomicity, sanitised export, merging import |
+| `diagnostics`, `catalog`, `installer`, `update`, `trusted-publisher`, `brand-assets` | provider probes, verification dates, installers, signed-update pinning, icon set |
 
 ---
 
@@ -320,88 +337,96 @@ Test Files  7 passed (7)
 
 ```
 src/
-├── index.ts              entrypoint: guards → config → listen on 127.0.0.1
-├── app.ts                Fastify assembly, hooks, error handling
+├── index.ts              boot: logging, single-instance lock, config, secrets, listen
+├── app.ts                Fastify assembly, guards, rate limit, security headers, error shape
 ├── api/
-│   ├── routes.ts         /health, /v1/models, /v1/chat/completions (SSE)
-│   └── admin.ts          /admin/* configuration and token management
+│   ├── routes.ts         /health, /v1/* — one failover executor for every surface
+│   ├── admin.ts          /admin/* sessions, providers, analytics, diagnostics, transfer
+│   └── sse.ts            hijacked, drain-aware SSE writer with an idle timeout
 ├── config/
 │   ├── schema.ts         zod schema — validation is the security boundary
-│   ├── store.ts          load / persist / atomic write
-│   └── paths.ts          %LOCALAPPDATA% paths, atomic writes, icacls ACL
+│   ├── store.ts          load, persist-before-assign, corrupt-file recovery
+│   ├── transfer.ts       sanitised export, merging import
+│   └── paths.ts          %LOCALAPPDATA% layout, atomic writes, icacls ACL
 ├── providers/
-│   ├── catalog.ts        verified facts: base URLs, caveats, free models
-│   ├── adapter.ts        one OpenAI-compatible adapter, profile-driven
-│   ├── router.ts         hybrid routing, failover, free-only choke point
-│   └── health.ts         EWMA latency, cooldown, circuit breaker
+│   ├── registry.ts       one immutable descriptor per provider kind
+│   ├── catalog.ts        verified facts: free models, sources, verification date
+│   ├── capabilities.ts   which model may serve which route
+│   ├── adapter.ts        request shaping, outbound URL policy, one attempt
+│   ├── router.ts         candidates → score → failover, explain()
+│   ├── health.ts         EWMA latency, cooldown, circuit breaker, single-flight probe
+│   └── diagnostics.ts    one bounded request per provider
 ├── security/
 │   ├── dpapi.ts          PowerShell DPAPI driver (fail-closed)
 │   ├── secret-store.ts   encrypted persistence + bounded cache
 │   ├── localhost.ts      bind guard, Host check, origin check
 │   ├── auth.ts           tokens, sessions, constant-time compare
+│   ├── safe-url.ts       outbound policy (SSRF)
+│   ├── rate-limit.ts     token buckets and penalty lockout
 │   └── redact.ts         log redaction (patterns + registered values)
-└── ui/                   symbol-only administration UI (vanilla HTML/CSS/JS)
+├── observability/        metrics (counters, no content), redacted rotating log sink
+├── update/               release check, installer, publisher pin (fail-closed)
+└── ui/                   console: vanilla HTML/CSS/JS, no build step, no remote assets
 ```
 
 Design notes:
 
-- **Adapters are data, not classes.** Provider differences (base URL, headers, dropped parameters) live in `catalog.ts` and an `AdapterProfile`, so adding a provider is usually a catalog entry.
-- **The router is the only place that picks a provider.** Routes never branch on provider kind.
-- **The secret store sits behind `DpapiDriver`**, so a native implementation can replace the PowerShell one without touching the rest of the gateway.
+- **Provider differences are data.** Auth strategy, capability set, parameter
+  policy, extra headers and the outbound network policy live in one frozen
+  descriptor per provider kind. The router never branches on provider name.
+- **The router is the only place that picks a provider**, and it is the only
+  place that decides a model is eligible — the free-only choke point.
+- **One failover executor.** Chat, streaming, embeddings, images and responses
+  share it, so their behaviour cannot drift apart again.
+- **The secret store sits behind `DpapiDriver`**, so a native implementation can
+  replace the PowerShell one without touching the rest of the gateway.
+
+[`docs/architecture.md`](docs/architecture.md) has the request lifecycle, the
+security boundaries and the approaches that were considered and rejected.
+[`docs/design/DESIGN_SYSTEM.md`](docs/design/DESIGN_SYSTEM.md) covers the
+console's visual contract.
 
 ---
 
 ## Troubleshooting
 
-### `Refusing to start: the gateway may only bind to 127.0.0.1`
+[`docs/troubleshooting.md`](docs/troubleshooting.md) is the full guide — start
+with the console's **Diagnostics** panel, which checks every provider's URL
+policy, credential, reachability and model visibility in one run. The four you
+are most likely to meet:
 
-Your `config.json` has a non-loopback `host`. This is deliberate — the gateway is local-only. Restore `"host": "127.0.0.1"` in `%LOCALAPPDATA%\LocalAIGateway\config.json`.
+| Symptom | Cause |
+| --- | --- |
+| `421` — not addressed to the loopback interface | the `Host` header is not loopback; this is the DNS-rebinding control. Use `http://127.0.0.1:8787` |
+| `401` on `/v1/*` | missing or wrong **gateway** token — it is not the administrator token |
+| `404 no_candidate` | not allowlisted, not marked free, or cannot serve that route. Ask `GET /admin/routing/explain` |
+| `429` with `Retry-After` | a local rate limit, or a provider's own limit putting that key into cooldown |
 
-### `421 The gateway only accepts requests addressed to the loopback interface`
-
-The `Host` header is not loopback — this is the DNS-rebinding control. Reach it as `http://127.0.0.1:8787` or `http://localhost:8787`.
-
-### `401` on `/v1/*`
-
-Missing or wrong bearer token. The **gateway token** is not the **admin token** — they are separate secrets. Use the gateway token for clients.
-
-### `503 … the gateway token has not been configured`
-
-No gateway token exists yet. Generate one from the admin UI, or `POST /admin/tokens/gateway/rotate`.
-
-### `404 no_candidate` for a model
-
-No enabled provider with an enabled key allowlists that model. Check `GET /v1/models`. The name match is case-insensitive and treats `_` as `-`.
-
-### `502 all_attempts_failed`
-
-Every permitted candidate failed. `error.attempts` lists each provider, model, key and reason. Common causes: a rejected key (401/403), a rate limit (429), or the model being removed upstream.
-
-### `POWERSHELL_NOT_FOUND` / `DPAPI_TIMEOUT`
-
-DPAPI could not run. Check that `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` exists. **The gateway fails closed — it will not fall back to storing plaintext.** If this persists, secret storage is unavailable and keys cannot be read.
-
-### Streaming reaches the client late or buffered
-
-Confirm no proxy sits in front; the gateway sets `X-Accel-Buffering: no` and `Cache-Control: no-cache, no-transform`.
-
-### A provider keeps returning `429`
-
-Free tiers are rate-limited. The router records it, applies cooldown, and fails over to another key or provider. Wait for the cooldown, add another key, or lower that provider's priority.
+`POWERSHELL_NOT_FOUND` / `DPAPI_SPAWN_FAILED` means secret storage is
+unavailable; the gateway fails closed rather than falling back to plaintext.
 
 ---
 
 ## Security
 
-Read [SECURITY.md](SECURITY.md) — threat model, DPAPI design, cache lifecycle, failure behaviour and test evidence.
+Read [SECURITY.md](SECURITY.md) — threat model, DPAPI design, cache lifecycle,
+failure behaviour, and what 1.2.0 changed. Quick version:
 
-Quick version: local-only bind, DPAPI `CurrentUser` at rest, constant-time auth, redacted logs, no plaintext fallback, no telemetry, no paid fallback.
-
----
+- loopback bind, a non-loopback `Host` is rejected with `421`;
+- API keys encrypted at rest with DPAPI `CurrentUser`, fail-closed, no plaintext
+  path;
+- constant-time token comparison, and a session exchange with a lockout;
+- **no route returns a credential** except an authenticated, `no-store`
+  `GET /admin/tokens/gateway/reveal`;
+- redacted, rotated log file; no secret registrable into a log;
+- rate limiting on `/v1/*` and `/admin/*`;
+- an outbound URL policy that refuses metadata, link-local and (by default)
+  private destinations;
+- no telemetry, no cloud account, and no paid fallback.
 
 ## Provider status
 
-See [docs/providers.md](docs/providers.md) for the full verification matrix with official sources and the 2026-10-21 verification date.
+See [docs/providers.md](docs/providers.md) for the full verification matrix with official sources and the 2026-10-21 verification date. Adding a provider, and the bar a model must clear to be labelled free, is documented in [docs/provider-development.md](docs/provider-development.md).
 
 **Verified free (no card):** Gemini, Groq, SambaNova, Kilo, OpenCode, Requesty · **Local:** Ollama, LM Studio · **Ships disabled (status unverified):** BazaarLink, Zhipu, AnyAPI, Poolside, Mistral, OpenRouter, Cline, SiliconFlow · **Rejected:** Cerebras, GitHub Models, HuggingFace, DeepSeek, Together, Fireworks, AIML, and others with no qualifying free tier.
 
@@ -410,14 +435,23 @@ See [docs/providers.md](docs/providers.md) for the full verification matrix with
 ## Limitations and known issues
 
 - **Windows only.** DPAPI and the PowerShell codec are Windows-specific.
-- **No audio or batch endpoints.** Embeddings, image generation and the Responses API are implemented as pass-throughs; streaming (`stream: true`) is only supported for chat completions, and `/v1/responses` is non-streaming.
+- **No audio, moderation, legacy-completions or batch endpoints.** They are not
+  implemented and they return an honest `404` naming the surface, rather than a
+  stub that looks like a working answer. Streaming (`stream: true`) is supported
+  for chat completions; `/v1/responses` is non-streaming.
 - **Tool calls are passed through** but not translated; provider support varies.
+- **Unsigned builds cannot auto-install updates.** The publisher pin is empty in
+  the checked-in tree, and the release manifest reports `authenticode:
+  NotSigned` rather than claiming a signature it does not have.
+- **Two moderate `npm audit` advisories** remain in `glob`/`minimatch` via
+  `@fastify/static`; no fixed version is available without a breaking upgrade.
+  See [`SECURITY.md`](SECURITY.md#known-dependency-advisories).
 - **OpenCode free-model streaming is unconfirmed** — verify before relying on SSE through it.
 - **Mistral has no pre-allowlisted model** — its Free-mode roster is not published; add ids yourself from your organisation's limits page.
 - **No model is pre-allowlisted for AnyAPI or Poolside** — official docs name free models but do not publish their exact API id strings.
-- **`verified` means "free on 2026-10-20"**, never "free forever". Free tiers change; re-read the matrix when you see new `429`s or `404`s.
+- **`verified` means "free on the date recorded beside it"**, never "free forever". Free tiers change; re-read the matrix when you see new `429`s or `404`s.
 - **Health state is in-memory** and intentionally resets on restart.
-- **Admin UI is a single page** with no history or undo; changes persist immediately.
+- **Admin UI is a single page** with no history or undo; changes persist immediately. Analytics counters are in-memory and reset on restart.
 
 
 ## Building for Windows
@@ -478,9 +512,25 @@ Full A-to-Z guide: [docs/deployment/windows-build-release.md](docs/deployment/wi
 ## Credits
 
 - **Made in Bangladesh** 🇧🇩
-- **Open Source** — MIT License
+- **Open Source** — [MIT License](LICENSE)
 - **Developer:** Hr Habib
 - GitHub: https://github.com/habibbrox2
+
+## Documentation
+
+| Document | Contents |
+| --- | --- |
+| [`docs/api.md`](docs/api.md) | every route, every error, every header |
+| [`docs/architecture.md`](docs/architecture.md) | request lifecycle, security boundaries, rejected approaches |
+| [`docs/troubleshooting.md`](docs/troubleshooting.md) | symptom → cause → fix |
+| [`docs/upgrade.md`](docs/upgrade.md) | upgrading, the 1.2.0 breaking change, recovery, rollback |
+| [`docs/connect-a-client.md`](docs/connect-a-client.md) | OpenAI SDKs, Claude Code, OpenCode, IDE extensions |
+| [`docs/providers.md`](docs/providers.md) | the verified free-tier matrix and its sources |
+| [`docs/provider-development.md`](docs/provider-development.md) | adding a provider, and the bar for "free" |
+| [`docs/design/DESIGN_SYSTEM.md`](docs/design/DESIGN_SYSTEM.md) | the console's visual and accessibility contract |
+| [`CHANGELOG.md`](CHANGELOG.md) | what changed, in which version |
+| [`SECURITY.md`](SECURITY.md) | threat model and disclosure |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | setup, ground rules, tests |
 
 ## Desktop application
 

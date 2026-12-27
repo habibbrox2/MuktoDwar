@@ -1,0 +1,141 @@
+# Changelog
+
+All notable changes to MuktoDwar are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+Upgrade notes live in [`docs/upgrade.md`](docs/upgrade.md).
+
+## [1.2.0] — 2026-12-27
+
+A security and architecture release. The gateway's guarantees are unchanged —
+loopback-only, Windows DPAPI, free-only by construction, OpenAI-compatible —
+and three paths that undermined them are closed.
+
+### Security
+
+- **Removed `GET /admin/default-token`.** It returned the plaintext
+  administrator token to any local caller, with no authentication, until the
+  first rotation. Any process on the machine could take over the gateway.
+  First-run bootstrapping now uses
+  `%LOCALAPPDATA%\LocalAIGateway\first-run-token.txt`, which is restricted to
+  the current user and deleted by the first successful sign-in.
+- **Removed `GET /admin/gateway-token`.** It handed the gateway token to the
+  browser. The console no longer needs it: the playground runs server-side
+  through the admin session, and copyable snippets use a placeholder.
+  An explicit, authenticated, `no-store` `GET /admin/tokens/gateway/reveal`
+  exists for the operator's own copy-out.
+- **Rate limiting** on `/v1/*` and `/admin/*`, with `Retry-After` and
+  OpenAI-shaped `429` bodies. The token exchange has its own bucket and an
+  exponential lockout, so the admin token can no longer be guessed without
+  bound.
+- **Constant-time admin token comparison** in the session exchange, matching
+  every other credential check.
+- **Outbound URL policy (SSRF).** Provider URLs must be `http`/`https`, carry
+  no credentials or fragment, and must not resolve to an unspecified,
+  link-local or cloud-metadata address. Private ranges are allowed only for
+  Ollama, LM Studio and an explicitly self-hosted custom endpoint. A public
+  endpoint must use `https`.
+- **Rotating the admin token now revokes every live session** instead of
+  leaving earlier sessions valid for up to twelve hours.
+- **Fixed: removing a provider key deleted the wrong secret.** The lookup ran
+  against the already-filtered array, so the ciphertext was orphaned on disk
+  forever.
+- **The log file is redacted, buffered and size-capped.** It previously
+  recorded the first-run admin token in plaintext, appended synchronously from
+  inside `process.stdout.write`, and grew without limit.
+- **Security headers** on the console: strict CSP, `nosniff`,
+  `frame-ancestors 'none'`, `no-referrer`, COOP/CORP.
+- **`npm run check:secrets`** scans the working tree for credential shapes and
+  fails the build; CI now also runs `npm audit` on shipped dependencies.
+
+### Added
+
+- `routing.mode` now actually changes the ranking: `priority` orders by the
+  priority number, `latency` by measured response time, `hybrid` by the
+  configured weights. In 1.1.x the setting was stored, displayed and ignored.
+- Capability declarations. A model may declare `chat`, `stream`, `embeddings`,
+  `images`, `vision`, `audio`, `reasoning`, `tools`, `json-mode`. A request
+  that needs a capability a model lacks no longer reaches it, so an embedding
+  request is no longer forwarded to a chat-only model. A model that declares
+  nothing stays eligible, so existing allowlists are unaffected.
+- Provider registry (`src/providers/registry.ts`): one immutable descriptor per
+  provider kind holds the auth strategy, capability set, parameter policy,
+  extra headers and outbound network policy. The router no longer names any
+  provider.
+- Routing transparency: `X-MuktoDwar-Route` on every served response, and
+  `GET /admin/routing/explain?model=&route=` returns every candidate with its
+  score signals and every rejected candidate with a reason.
+- Local analytics: `GET /admin/analytics`, `POST /admin/analytics/reset` and a
+  console panel. Counts, durations, provider/model identifiers and error
+  classes only — no prompt or response content. Estimated and
+  provider-reported token totals are kept and displayed separately.
+- Provider diagnostics: `GET /admin/diagnostics` and a console panel. One
+  bounded model listing per provider, no prompt tokens spent, no credential
+  returned.
+- Configuration export and import: `GET /admin/config/export`,
+  `POST /admin/config/import` (with `dryRun`). The export carries no key
+  material and no secret ids; the import never introduces or destroys a key.
+- Circuit-breaker probes are now single-flight, so a half-open breaker admits
+  exactly one request instead of every request in flight.
+- `gateway.streamIdleTimeoutMs` is enforced: a silent upstream closes the
+  stream with a diagnostic frame instead of hanging the connection.
+- Per-key `failureThreshold` and `cooldownMs` are honoured. When the global
+  and per-key policies disagree, the more conservative one wins.
+- Console: Analytics and Diagnostics panels, light/dark theme toggle, a system
+  message and temperature field in the playground, and explicit empty,
+  loading and error states.
+
+### Changed
+
+- One failover executor serves chat, streaming, embeddings, images and the
+  Responses API. The five duplicated loops had drifted apart; behaviour is now
+  identical across surfaces by construction.
+- `ConfigStore.update()` persists before it changes the in-memory
+  configuration, so a failed write cannot leave memory ahead of disk.
+- `ConfigStore.load({ recover: true })` quarantines an unreadable
+  `config.json` beside the original and starts from defaults instead of
+  leaving the installation unable to boot.
+- The console shows a first-run hint pointing at the token file instead of
+  logging in silently.
+- Startup retries at most three times and only before the port is bound,
+  instead of re-entering `main()` and fighting for port 8787.
+
+### Removed
+
+- `GET /admin/default-token` and `GET /admin/gateway-token` (see Security).
+  See [`docs/upgrade.md`](docs/upgrade.md) for the one manual step.
+
+### Known limitations
+
+- Unsigned builds cannot auto-install updates. The publisher pin is empty in
+  the checked-in tree and the release manifest reports
+  `authenticode: NotSigned` honestly.
+- Two moderate `npm audit` advisories remain in `glob`/`minimatch`, reached
+  through `@fastify/static`; no fixed version is available without a breaking
+  upgrade. They are a denial-of-service shape in glob-pattern parsing, reachable
+  only by a local caller passing a hostile pattern to a static route.
+- `/v1/completions`, `/v1/moderations` and `/v1/models/{id}` are not
+  implemented. A stub would be a false compatibility claim.
+- No portable ZIP, no native tray icon and no native notifications — see
+  `FEATURE_GAP_ANALYSIS.md` §6 for the reasoning.
+
+### Verification of this release
+
+| Check | Result |
+| --- | --- |
+| `npx tsc --noEmit` | clean |
+| `npm test` on `windows-latest` (CI [52084002344](https://github.com/habibbrox2/MuktoDwar/actions/runs/52084002344)) | **267 passed** |
+| `npm test` on Linux | 258 passed, 9 failed — `dpapi.test.ts` only, which needs real Windows DPAPI |
+| `npm run build` | succeeds |
+| `npm run check:secrets` | clean |
+| `npm run version:check` | 1.2.0 consistent across package, executable, installers and docs |
+| Windows packaging smoke test (CI [52084002488](https://github.com/habibbrox2/MuktoDwar/actions/runs/52084002488)) | pass — install, upgrade from 1.1.3 preserving the DPAPI token, MSI install/repair/uninstall, and the one-time token file removed on sign-in |
+| manual smoke on a booted build | console + CSP headers, `/health`, `/v1/models`, `/admin/{status,analytics,diagnostics,routing/explain,config/export,tokens/gateway/reveal}`, `/admin/playground/chat`, and an honest `502` with `attempts` from `/v1/chat/completions` |
+
+No release artifact was published from this work: the release workflow is
+tag-gated, and no tag was created.
+
+## [1.1.4] — 2026-10-22
+
+Previous release. See the GitHub release notes for its history.
