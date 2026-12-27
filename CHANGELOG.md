@@ -120,6 +120,22 @@ and three paths that undermined them are closed.
 - No portable ZIP, no native tray icon and no native notifications — see
   `FEATURE_GAP_ANALYSIS.md` §6 for the reasoning.
 
+### Verification of this release
+
+| Check | Result |
+| --- | --- |
+| `npx tsc --noEmit` | clean |
+| `npm test` on `windows-latest` (CI [52084002344](https://github.com/habibbrox2/MuktoDwar/actions/runs/52084002344)) | **267 passed** |
+| `npm test` on Linux | 258 passed, 9 failed — `dpapi.test.ts` only, which needs real Windows DPAPI |
+| `npm run build` | succeeds |
+| `npm run check:secrets` | clean |
+| `npm run version:check` | 1.2.0 consistent across package, executable, installers and docs |
+| Windows packaging smoke test (CI [52084002488](https://github.com/habibbrox2/MuktoDwar/actions/runs/52084002488)) | pass — install, upgrade from 1.1.3 preserving the DPAPI token, MSI install/repair/uninstall, and the one-time token file removed on sign-in |
+| manual smoke on a booted build | console + CSP headers, `/health`, `/v1/models`, `/admin/{status,analytics,diagnostics,routing/explain,config/export,tokens/gateway/reveal}`, `/admin/playground/chat`, and an honest `502` with `attempts` from `/v1/chat/completions` |
+
+No release artifact was published from this work: the release workflow is
+tag-gated, and no tag was created.
+
 ## [1.1.4] — 2026-10-22
 
 Previous release. See the GitHub release notes for its history.

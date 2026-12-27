@@ -54,7 +54,7 @@ npm run brand:build
 - 📊 **Local analytics** — requests, outcomes, latency and routing decisions, with estimated and provider-reported tokens kept apart. No prompt or response text is retained.
 - 🩺 **Provider diagnostics** — one bounded model listing per provider: URL policy, credential, reachability, model visibility. Spends no prompt tokens.
 - 🎨 **Themeable console** — dark and light, keyboard reachable, reduced-motion aware, no remote assets.
-- 🧪 **Tested** — 265 tests: unit, integration, security, routing, streaming, configuration, analytics, transfer, redaction. Provider calls are stubbed; no test spends a real credit.
+- 🧪 **Tested** — 267 tests: unit, integration, security, routing, streaming, configuration, analytics, transfer, redaction. Provider calls are stubbed; no test spends a real credit.
 
 ---
 
@@ -294,7 +294,7 @@ npm run build         # tsc -p tsconfig.build.json  → dist/
 npm start             # node dist/index.js
 npm run lint          # tsc --noEmit, strictest settings
 npm run check:secrets # fails on a credential shape in the working tree
-npm test              # vitest run  (265 tests, 20 files)
+npm test              # vitest run  (267 tests, 20 files)
 npm run test:watch    # vitest watch
 npm run audit         # npm audit on shipped dependencies
 npm run verify        # lint + secret scan + test + build + version check
@@ -304,8 +304,8 @@ npm run verify        # lint + secret scan + test + build + version check
 
 | Environment | Result |
 |---|---|
-| Linux, Node 26 (development container) | 20 files, **256 passed**, 9 failed — all of them `dpapi.test.ts`, which needs real Windows DPAPI |
-| `windows-latest` (CI) | the full suite, including `dpapi.test.ts` |
+| `windows-latest`, CI run [52084002344](https://github.com/habibbrox2/MuktoDwar/actions/runs/52084002344) | **267 passed**, 20 files — `npm run verify` plus the shipped-dependency audit |
+| Linux, Node 22 (development container) | 20 files, **258 passed**, 9 failed — all of them `dpapi.test.ts`, which needs real Windows DPAPI |
 
 | Suite | Covers |
 |---|---|
