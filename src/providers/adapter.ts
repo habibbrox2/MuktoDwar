@@ -8,6 +8,8 @@
  */
 
 import { Readable } from 'node:stream';
+import { assertSafeOutboundUrl, PUBLIC_ONLY_POLICY, UnsafeUrlError } from '../security/safe-url.js';
+import type { OutboundUrlPolicy } from '../security/safe-url.js';
 import type { ProviderStreamResult } from './types.js';
 import { ProviderError } from './types.js';
 import type {
@@ -34,6 +36,15 @@ export interface AdapterProfile {
   readonly connectTimeoutMs: number;
   /** Default model when request does not specify one. */
   readonly defaultModel?: string;
+  /**
+   * What this adapter is allowed to reach on the network.
+   *
+   * The default is the public internet only, so an adapter constructed
+   * without a policy cannot be pointed at a metadata endpoint or a private
+   * service. The registry supplies the policy for providers whose documented
+   * endpoint is on this machine.
+   */
+  readonly outboundPolicy?: OutboundUrlPolicy;
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -403,6 +414,19 @@ export class OpenAiCompatibleAdapter implements ProviderAdapter {
     path = 'chat/completions',
   ): Promise<Response> {
     const url = `${this.profile.baseUrl}${path}`;
+
+    // Defence in depth: the router and the connection test both validate the
+    // URL, and the transport validates it again before any bytes leave the
+    // process. A misconfigured provider must fail closed.
+    try {
+      assertSafeOutboundUrl(url, this.profile.outboundPolicy ?? PUBLIC_ONLY_POLICY);
+    } catch (error) {
+      throw new ProviderError(
+        error instanceof UnsafeUrlError ? error.message : 'The provider URL was rejected by the outbound policy.',
+        { retryable: false, code: 'outbound_url_rejected' },
+      );
+    }
+
     const headers: Record<string, string> = {
       'content-type': 'application/json',
       accept: streaming ? 'text/event-stream' : 'application/json',

@@ -24,5 +24,14 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Verify (typecheck + tests + build)
+      - name: Verify (typecheck + secret scan + tests + build + version)
         run: npm run verify
+
+      # Fail on a high or critical advisory in a shipped dependency, and
+      # report the rest without breaking the build. See SECURITY.md.
+      - name: Dependency audit (shipped dependencies)
+        run: npm audit --omit=dev --audit-level=high
+        continue-on-error: false
+
+      - name: Report the full dependency audit
+        run: npm audit --omit=dev || true

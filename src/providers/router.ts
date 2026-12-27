@@ -7,18 +7,28 @@
  *  - Health: the success ratio and recent failure streak of a key.
  *  - Availability: cooldown and circuit-breaker state.
  *
- * Two rules constrain everything the router does:
+ * Three rules constrain everything the router does:
  *  1. Only models the administrator allowlisted *and* marked free are ever
  *     candidates. There is no code path that selects a non-free model.
  *  2. The number of attempts is bounded. A request tries at most
  *     `maxAttempts` candidates and then fails.
+ *  3. A candidate must be able to serve the route it is being asked for. A
+ *     model that declares capabilities is filtered strictly; a model that
+ *     declares none keeps the previous permissive behaviour.
+ *
+ * Every route goes through one executor. Before this, each of the five
+ * request shapes carried its own copy of the failover loop, and the copies
+ * had drifted apart. One executor means one behaviour, one attempt record and
+ * one place to add a signal.
  */
 
 import type { GatewayConfig, ModelEntry, ProviderConfig } from '../config/schema.js';
 import { HealthTracker } from './health.js';
 import { OpenAiCompatibleAdapter } from './adapter.js';
-import type { AdapterProfile } from './adapter.js';
+import { profileForProvider } from './registry.js';
 import { catalogFor } from './catalog.js';
+import { capabilityMismatchReason, modelSupports } from './capabilities.js';
+import type { RouteRequirement } from './capabilities.js';
 import { ProviderError } from './types.js';
 import type {
   ChatCompletionRequest,
@@ -43,6 +53,18 @@ const ANONYMOUS_KEY_ID = 'anonymous';
  */
 export const GATEWAY_AUTO_MODEL = 'mukto-auto/free';
 
+/** The signals behind a score, exposed so a decision can be explained. */
+export interface ScoreSignals {
+  /** 0..1, where 1 is the best possible priority. */
+  readonly priority: number;
+  /** 0..1, where 1 means an instant response. */
+  readonly latency: number;
+  /** 0..1, from the observed success ratio. */
+  readonly health: number;
+  /** 0..1, favouring a larger context window. */
+  readonly context: number;
+}
+
 /** One candidate route: a provider, a model and a key. */
 export interface RouteCandidate {
   readonly provider: ProviderConfig;
@@ -58,8 +80,63 @@ export interface RouteCandidate {
   readonly anonymous: boolean;
   /** The score the router computed. Higher is better. */
   readonly score: number;
+  /** The individual signals, for the routing explanation. */
+  readonly signals: ScoreSignals;
   /** True when this candidate is a circuit-breaker probe. */
   readonly probe: boolean;
+}
+
+/** One failed attempt. */
+export interface RouteAttempt {
+  readonly providerId: string;
+  readonly model: string;
+  readonly keyId: string;
+  readonly reason: string;
+}
+
+/** What the router did, for the response header and the console. */
+export interface RouteTrace {
+  readonly attempts: readonly RouteAttempt[];
+  /** One sentence explaining the winning choice. */
+  readonly decision: string;
+  /** How many candidates were eligible. */
+  readonly eligible: number;
+  /** Candidates skipped because a model declared the wrong capabilities. */
+  readonly capabilitySkipped: number;
+  /**
+   * True when the gateway's own auto alias chose the model, rather than the
+   * client naming it. Callers report this to analytics instead of comparing
+   * the request string, because an empty model resolves to the configured
+   * default first and only falls back to the alias when no default is set.
+   */
+  readonly auto: boolean;
+}
+
+/** A candidate that was considered but could not serve the request. */
+export interface RejectedCandidate {
+  readonly providerId: string;
+  readonly model: string;
+  readonly reason: string;
+}
+
+/** The full routing explanation for one model. */
+export interface RoutingExplanation {
+  readonly requestedModel: string;
+  readonly resolvedModel: string;
+  readonly mode: string;
+  readonly requirement: RouteRequirement;
+  /** True when the auto alias selected the model, not the request. */
+  readonly auto: boolean;
+  readonly candidates: Array<{
+    readonly providerId: string;
+    readonly providerLabel: string;
+    readonly model: string;
+    readonly keyId: string;
+    readonly score: number;
+    readonly signals: ScoreSignals;
+    readonly probe: boolean;
+  }>;
+  readonly rejected: readonly RejectedCandidate[];
 }
 
 /** Why a request could not be served. */
@@ -90,33 +167,6 @@ export interface RouterDependencies {
 }
 
 /**
- * Build the adapter profile for a provider, applying the documented
- * incompatibilities of that provider.
- */
-function profileFor(provider: ProviderConfig): AdapterProfile {
-  const catalog = catalogFor(provider.kind);
-  const baseUrl = provider.baseUrl ?? catalog.baseUrl;
-  return {
-    baseUrl: baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`,
-    useBearer: !provider.anonymous && catalog.requiresKey,
-    supportsSamplingExtras: provider.kind !== 'groq',
-    supportsPenalties: provider.kind !== 'sambanova',
-    connectTimeoutMs: 30_000,
-    ...(provider.kind === 'openrouter'
-      ? {
-          extraHeaders: {
-            'HTTP-Referer': 'http://localhost:8787',
-            'X-Title': 'Local AI Gateway',
-          },
-        }
-      : {}),
-    // BazaarLink can fall back to paid usage when an account holds a
-    // balance. Paid fallback is prohibited, so we always pin it off.
-    ...(provider.kind === 'bazaarlink' ? { extraHeaders: { 'X-Free-Fallback': 'false' } } : {}),
-  };
-}
-
-/**
  * Normalise a requested model name.
  *
  * Clients vary in how they spell a model, so comparison is case-insensitive
@@ -124,6 +174,13 @@ function profileFor(provider: ProviderConfig): AdapterProfile {
  */
 function normaliseModel(model: string): string {
   return model.trim().toLowerCase().replace(/_/g, '-');
+}
+
+/** A sentence describing the mode's weighting, used in the explanation. */
+function describeMode(mode: string): string {
+  if (mode === 'priority') return 'priority mode: the lowest priority number wins';
+  if (mode === 'latency') return 'latency mode: the fastest measured response wins';
+  return 'hybrid mode: priority, latency and health are weighted';
 }
 
 /** The hybrid router. */
@@ -210,49 +267,101 @@ export class Router {
   }
 
   /**
-   * Compute the candidate list for a model, in ranked order.
+   * The candidate list for a model, ranked.
    *
-   * A candidate is only produced when the provider is enabled, the model is
-   * allowlisted *and* marked free, and the key is enabled. A provider whose
-   * free tier needs no key produces a candidate without a key.
-   *
-   * The gateway's auto model is special: it matches every allowlisted free
-   * model, so the list is the ranking of all of them and the first entry
-   * is the one that serves the request.
+   * This is the only place a model becomes routable, and therefore the only
+   * place the free-only guarantee has to be enforced.
    */
   async candidates(requestedModel: string): Promise<RouteCandidate[]> {
+    return (await this.rank(requestedModel, 'chat')).candidates;
+  }
+
+  /**
+   * Rank every candidate for a model, keeping the rejected ones with a reason.
+   *
+   * The reason list is what makes routing transparent: an administrator who
+   * asks "why was my provider not used" gets an answer instead of a guess.
+   */
+  private async rank(
+    requestedModel: string,
+    requirement: RouteRequirement,
+  ): Promise<{ resolvedModel: string; auto: boolean; candidates: RouteCandidate[]; rejected: RejectedCandidate[] }> {
     const model = this.resolveRequestedModel(requestedModel);
     const target = normaliseModel(model);
     const auto = target === normaliseModel(GATEWAY_AUTO_MODEL);
     const results: RouteCandidate[] = [];
+    const rejected: RejectedCandidate[] = [];
 
     for (const provider of this.deps.config.providers) {
-      if (!provider.enabled) continue;
+      if (!provider.enabled) {
+        if (!auto) {
+          for (const entry of provider.models) {
+            if (normaliseModel(entry.id) === target) {
+              rejected.push({ providerId: provider.id, model: entry.id, reason: 'The provider is disabled.' });
+            }
+          }
+        }
+        continue;
+      }
 
       for (const entry of provider.models) {
+        if (!auto && normaliseModel(entry.id) !== target) continue;
+
         // Free-only enforcement. This is the single choke point that keeps
         // the gateway from ever contacting a paid model.
-        if (!entry.free) continue;
-        if (!auto && normaliseModel(entry.id) !== target) continue;
+        if (!entry.free) {
+          rejected.push({
+            providerId: provider.id,
+            model: entry.id,
+            reason: 'The model is not marked free, so it is never eligible.',
+          });
+          continue;
+        }
+
+        // Capability enforcement. Undeclared models stay eligible.
+        if (!modelSupports(entry, requirement)) {
+          rejected.push({
+            providerId: provider.id,
+            model: entry.id,
+            reason: capabilityMismatchReason(entry, requirement),
+          });
+          continue;
+        }
 
         const keys = provider.keys.filter((key) => key.enabled);
         if (keys.length === 0) {
           // A provider that needs no key is a candidate without one. A
           // provider that needs a key but has none is skipped entirely, so
           // the request is never sent without a credential.
-          if (this.requiresCredential(provider)) continue;
+          if (this.requiresCredential(provider)) {
+            rejected.push({
+              providerId: provider.id,
+              model: entry.id,
+              reason: 'The provider needs an API key and has no enabled key.',
+            });
+            continue;
+          }
 
           const available = this.deps.health.isAvailable(provider.id, ANONYMOUS_KEY_ID);
           const probe = this.deps.health.isProbeEligible(provider.id, ANONYMOUS_KEY_ID);
-          if (!available && !probe) continue;
+          if (!available && !probe) {
+            rejected.push({
+              providerId: provider.id,
+              model: entry.id,
+              reason: 'The provider is in cooldown or its circuit breaker is open.',
+            });
+            continue;
+          }
 
+          const signals = this.signals(provider, ANONYMOUS_KEY_ID, entry);
           results.push({
             provider,
             model: entry,
             keyId: ANONYMOUS_KEY_ID,
             secretId: '',
             anonymous: true,
-            score: this.score(provider, ANONYMOUS_KEY_ID, entry),
+            score: this.weightedScore(signals),
+            signals,
             probe,
           });
           continue;
@@ -261,15 +370,24 @@ export class Router {
         for (const key of keys) {
           const available = this.deps.health.isAvailable(provider.id, key.id);
           const probe = this.deps.health.isProbeEligible(provider.id, key.id);
-          if (!available && !probe) continue;
+          if (!available && !probe) {
+            rejected.push({
+              providerId: provider.id,
+              model: entry.id,
+              reason: `Key ${key.id} is in cooldown or its circuit breaker is open.`,
+            });
+            continue;
+          }
 
+          const signals = this.signals(provider, key.id, entry);
           results.push({
             provider,
             model: entry,
             keyId: key.id,
             secretId: key.secretId,
             anonymous: false,
-            score: this.score(provider, key.id, entry),
+            score: this.weightedScore(signals),
+            signals,
             probe,
           });
         }
@@ -285,40 +403,53 @@ export class Router {
       return 0;
     });
 
-    return results;
+    return { resolvedModel: model, auto, candidates: results, rejected };
   }
 
   /**
-   * Score a candidate.
-   *
-   * The score is a weighted sum of normalised signals. Higher is better.
-   * The weighting comes from the routing configuration.
+   * The individual routing signals for a candidate, each normalised to 0..1.
    */
-  private score(provider: ProviderConfig, keyId: string, model: ModelEntry): number {
-    const { weights } = this.deps.config.routing;
+  private signals(provider: ProviderConfig, keyId: string, model: ModelEntry): ScoreSignals {
     const health = this.deps.health;
-
     // Priority: lower number is better, so invert it.
-    const priorityScore = 1 - Math.min(provider.priority, 1000) / 1000;
+    const priority = 1 - Math.min(provider.priority, 1000) / 1000;
 
-    // Latency: 0 ms scores 1, 5 s scores 0. Unknown latency is neutral.
     const state = health.state(provider.id, keyId);
-    const latencyScore =
-      state.latencyMs === null ? 0.5 : Math.max(0, 1 - state.latencyMs / 5000);
+    // Latency: 0 ms scores 1, 5 s scores 0. Unknown latency is neutral.
+    const latency = state.latencyMs === null ? 0.5 : Math.max(0, 1 - state.latencyMs / 5000);
 
     const healthScore = health.healthScore(provider.id, keyId);
 
     // A model with a larger context window is mildly preferred, because it
     // is more likely to satisfy a long conversation.
-    const contextScore = model.contextWindow
-      ? Math.min(1, model.contextWindow / 200_000)
-      : 0.5;
+    const context = model.contextWindow ? Math.min(1, model.contextWindow / 200_000) : 0.5;
+
+    return { priority, latency, health: healthScore, context };
+  }
+
+  /**
+   * Combine signals using the weights implied by the routing mode.
+   *
+   * `mode` is a real control: priority mode ignores latency and health,
+   * latency mode ignores priority and health, and hybrid uses the configured
+   * weights. The context preference is a small constant tie-breaker in every
+   * mode.
+   */
+  private weightedScore(signals: ScoreSignals): number {
+    const mode = this.deps.config.routing.mode;
+    const configured = this.deps.config.routing.weights;
+    const weights =
+      mode === 'priority'
+        ? { priority: 1, latency: 0, health: 0 }
+        : mode === 'latency'
+          ? { priority: 0, latency: 1, health: 0 }
+          : configured;
 
     return (
-      weights.priority * priorityScore +
-      weights.latency * latencyScore +
-      weights.health * healthScore +
-      0.5 * contextScore
+      weights.priority * signals.priority +
+      weights.latency * signals.latency +
+      weights.health * signals.health +
+      0.5 * signals.context
     );
   }
 
@@ -339,7 +470,6 @@ export class Router {
         apiKey = undefined;
       }
     }
-    const profile = profileFor(candidate.provider);
     // A provider that requires a key must never be called without one. A
     // provider whose free tier needs no key is called exactly as it is.
     if (this.requiresCredential(candidate.provider) && !apiKey) {
@@ -353,7 +483,7 @@ export class Router {
       providerId: candidate.provider.id,
       keyId: candidate.keyId,
       model: candidate.model.id,
-      profile,
+      profile: profileForProvider(candidate.provider),
       apiKey,
     });
   }
@@ -370,50 +500,101 @@ export class Router {
   }
 
   /**
-   * Execute a non-streaming request, trying candidates in ranked order.
+   * The per-key failure policy, when the administrator set one.
    *
-   * Failover is bounded by `routing.maxAttempts`. A candidate is skipped
-   * without being attempted when the previous failure was an authentication
-   * error on the same key, because retrying a rejected key is pointless.
+   * Falls back to the global routing values, so an unconfigured key behaves
+   * exactly as it did before.
    */
-  async complete(
-    request: ChatCompletionRequest,
+  private failurePolicyFor(candidate: RouteCandidate): { failureThreshold?: number; cooldownMs?: number } {
+    if (candidate.anonymous) return {};
+    const key = candidate.provider.keys.find((entry) => entry.id === candidate.keyId);
+    if (!key) return {};
+    return { failureThreshold: key.failureThreshold, cooldownMs: key.cooldownMs };
+  }
+
+  /** A one-sentence explanation of the winning candidate. */
+  private decisionFor(candidate: RouteCandidate, attemptCount: number): string {
+    const mode = describeMode(this.deps.config.routing.mode);
+    const probe = candidate.probe ? ', circuit-breaker probe' : '';
+    return `${candidate.provider.id}/${candidate.model.id} via key ${candidate.keyId} scored ${candidate.score.toFixed(2)} after ${attemptCount} attempt(s); ${mode}${probe}`;
+  }
+
+  /**
+   * The single failover executor.
+   *
+   * Bounded by `routing.maxAttempts`. A candidate is skipped without being
+   * attempted when the same credential was already rejected by this request,
+   * because retrying a rejected key is pointless — under this key or any
+   * other that shares the secret.
+   */
+  private async runWithFailover<T>(
+    requestedModel: string,
+    requirement: RouteRequirement,
     options: ProviderCallOptions,
-  ): Promise<{ result: ProviderCompletionResult; candidate: RouteCandidate }> {
-    const candidates = await this.candidates(request.model);
+    call: (
+      adapter: ProviderAdapter,
+      candidate: RouteCandidate,
+      options: ProviderCallOptions,
+    ) => Promise<{ value: T; latencyMs: number }>,
+  ): Promise<{ value: T; candidate: RouteCandidate; trace: RouteTrace }> {
+    const { resolvedModel, auto, candidates, rejected } = await this.rank(requestedModel, requirement);
+    const capabilitySkipped = rejected.filter((entry) => entry.reason.includes('does not declare')).length;
+
     if (candidates.length === 0) {
+      const capabilityNote =
+        capabilitySkipped > 0
+          ? ` ${capabilitySkipped} allowlisted model(s) were skipped because they do not declare the "${requirement}" capability.`
+          : '';
       throw new RoutingError(
         'no_candidate',
-        `No enabled provider offers the free model "${request.model}".`,
+        `No enabled provider offers a free model for "${resolvedModel}" that can serve a ${requirement} request.${capabilityNote}`,
         404,
       );
     }
 
     const maxAttempts = Math.min(this.deps.config.routing.maxAttempts, candidates.length);
     const attempts: Array<{ providerId: string; model: string; keyId: string; reason: string }> = [];
-    // Secrets whose credentials were rejected. Two keys that share a secret
-    // are the same credential, so an auth failure skips both.
-    const failedSecrets = new Set<string>();
+    const failedGroups = new Set<string>();
 
     for (const candidate of candidates.slice(0, maxAttempts)) {
-      if (failedSecrets.has(this.failureGroup(candidate))) continue;
+      if (failedGroups.has(this.failureGroup(candidate))) continue;
+
+      // A half-open breaker admits exactly one probe. If another request
+      // claimed it first, this candidate is skipped rather than stampeding
+      // the provider the breaker is trying to protect.
+      if (candidate.probe && !this.deps.health.beginProbe(candidate.provider.id, candidate.keyId)) continue;
 
       try {
         const adapter = await this.adapterFor(candidate);
-        const result = await adapter.complete({ ...request, model: candidate.model.id }, options);
-        this.deps.health.recordSuccess(candidate.provider.id, candidate.keyId, result.latencyMs);
-        return { result, candidate };
+        const outcome = await call(adapter, candidate, options);
+        this.deps.health.recordSuccess(candidate.provider.id, candidate.keyId, outcome.latencyMs);
+        return {
+          value: outcome.value,
+          candidate,
+          trace: {
+            attempts,
+            decision: this.decisionFor(candidate, attempts.length + 1),
+            eligible: candidates.length,
+            capabilitySkipped,
+            auto,
+          },
+        };
       } catch (error) {
         const providerError =
           error instanceof ProviderError
             ? error
             : new ProviderError('The provider call failed.', { retryable: true });
 
-        this.deps.health.recordFailure(candidate.provider.id, candidate.keyId, {
-          message: providerError.message,
-          authFailure: providerError.authFailure,
-          rateLimited: providerError.rateLimited,
-        });
+        this.deps.health.recordFailure(
+          candidate.provider.id,
+          candidate.keyId,
+          {
+            message: providerError.message,
+            authFailure: providerError.authFailure,
+            rateLimited: providerError.rateLimited,
+          },
+          this.failurePolicyFor(candidate),
+        );
 
         attempts.push({
           providerId: candidate.provider.id,
@@ -425,23 +606,71 @@ export class Router {
         if (providerError.authFailure) {
           // The credential is rejected. Retrying it, under this key or any
           // other that shares the secret, cannot succeed.
-          failedSecrets.add(this.failureGroup(candidate));
+          failedGroups.add(this.failureGroup(candidate));
         }
-        if (!providerError.retryable) {
-          // A non-retryable failure will not improve with another attempt at
-          // the same model, but another provider may still work, so we
-          // continue the loop rather than failing immediately.
-          continue;
-        }
+        // Every failure falls through to the next candidate. The attempt
+        // budget — not the error class — is what bounds the loop.
       }
     }
 
     throw new RoutingError(
       'all_attempts_failed',
-      `Every candidate failed for model "${request.model}".`,
+      `Every candidate failed for model "${resolvedModel}".`,
       502,
       attempts,
     );
+  }
+
+  /**
+   * Explain how a model would be routed, without calling anything.
+   *
+   * This is what makes a routing decision auditable after the fact.
+   */
+  async explain(
+    requestedModel: string,
+    requirement: RouteRequirement = 'chat',
+  ): Promise<RoutingExplanation> {
+    const { resolvedModel, auto, candidates, rejected } = await this.rank(requestedModel, requirement);
+    return {
+      requestedModel,
+      resolvedModel,
+      mode: this.deps.config.routing.mode,
+      requirement,
+      auto,
+      candidates: candidates.map((candidate) => ({
+        providerId: candidate.provider.id,
+        providerLabel: candidate.provider.label,
+        model: candidate.model.id,
+        keyId: candidate.keyId,
+        score: Number(candidate.score.toFixed(4)),
+        signals: {
+          priority: Number(candidate.signals.priority.toFixed(3)),
+          latency: Number(candidate.signals.latency.toFixed(3)),
+          health: Number(candidate.signals.health.toFixed(3)),
+          context: Number(candidate.signals.context.toFixed(3)),
+        },
+        probe: candidate.probe,
+      })),
+      rejected,
+    };
+  }
+
+  /** Execute a non-streaming chat completion. */
+  async complete(
+    request: ChatCompletionRequest,
+    options: ProviderCallOptions,
+  ): Promise<{ result: ProviderCompletionResult; candidate: RouteCandidate; trace: RouteTrace }> {
+    const { value, candidate, trace } = await this.runWithFailover<ProviderCompletionResult>(
+      request.model,
+      'chat',
+      options,
+      (adapter, current, callOptions) =>
+        adapter.complete({ ...request, model: current.model.id }, callOptions).then((result) => ({
+          value: result,
+          latencyMs: result.latencyMs,
+        })),
+    );
+    return { result: value, candidate, trace };
   }
 
   /**
@@ -454,179 +683,61 @@ export class Router {
   async stream(
     request: ChatCompletionRequest,
     options: ProviderCallOptions,
-  ): Promise<{ result: ProviderStreamResult; candidate: RouteCandidate }> {
-    const candidates = await this.candidates(request.model);
-    if (candidates.length === 0) {
-      throw new RoutingError(
-        'no_candidate',
-        `No enabled provider offers the free model "${request.model}".`,
-        404,
-      );
-    }
-
-    const maxAttempts = Math.min(this.deps.config.routing.maxAttempts, candidates.length);
-    const attempts: Array<{ providerId: string; model: string; keyId: string; reason: string }> = [];
-    const failedSecrets = new Set<string>();
-
-    for (const candidate of candidates.slice(0, maxAttempts)) {
-      if (failedSecrets.has(this.failureGroup(candidate))) continue;
-
-      try {
-        const adapter = await this.adapterFor(candidate);
-        const result = await adapter.stream({ ...request, model: candidate.model.id }, options);
-        this.deps.health.recordSuccess(candidate.provider.id, candidate.keyId, result.latencyMs);
-        return { result, candidate };
-      } catch (error) {
-        const providerError =
-          error instanceof ProviderError
-            ? error
-            : new ProviderError('The provider call failed.', { retryable: true });
-        this.deps.health.recordFailure(candidate.provider.id, candidate.keyId, {
-          message: providerError.message,
-          authFailure: providerError.authFailure,
-          rateLimited: providerError.rateLimited,
-        });
-        attempts.push({
-          providerId: candidate.provider.id,
-          model: candidate.model.id,
-          keyId: candidate.keyId,
-          reason: providerError.message.slice(0, 200),
-        });
-        if (providerError.authFailure) failedSecrets.add(this.failureGroup(candidate));
-      }
-    }
-
-    throw new RoutingError(
-      'all_attempts_failed',
-      `Every candidate failed for model "${request.model}".`,
-      502,
-      attempts,
+  ): Promise<{ result: ProviderStreamResult; candidate: RouteCandidate; trace: RouteTrace }> {
+    const { value, candidate, trace } = await this.runWithFailover<ProviderStreamResult>(
+      request.model,
+      'chat',
+      options,
+      (adapter, current, callOptions) =>
+        adapter.stream({ ...request, model: current.model.id }, callOptions).then((result) => ({
+          value: result,
+          latencyMs: result.latencyMs,
+        })),
     );
+    return { result: value, candidate, trace };
   }
 
-  /**
-   * Create an embedding vector, trying candidates in ranked order.
-   *
-   * Failover is bounded by `routing.maxAttempts`.
-   */
+  /** Create an embedding vector. */
   async embed(
     request: { model?: string; input: string },
     options: ProviderCallOptions,
-  ): Promise<{ result: { object: string; data: Array<{ embedding: number[]; index: number }>; usage: { prompt_tokens: number; completion_tokens?: number }; model: string }; latencyMs: number; candidate: RouteCandidate }> {
-    const model = this.resolveRequestedModel(request.model);
-    const candidates = await this.candidates(model);
-    if (candidates.length === 0) {
-      throw new RoutingError(
-        'no_candidate',
-        `No enabled provider offers the free model "${request.model}".`,
-        404,
-      );
-    }
-
-    const maxAttempts = Math.min(this.deps.config.routing.maxAttempts, candidates.length);
-    const attempts: Array<{ providerId: string; model: string; keyId: string; reason: string }> = [];
-    const failedSecrets = new Set<string>();
-
-    for (const candidate of candidates.slice(0, maxAttempts)) {
-      if (failedSecrets.has(this.failureGroup(candidate))) continue;
-
-      try {
-        const adapter = await this.adapterFor(candidate);
-        const result = await adapter.embed({ ...request, model: candidate.model.id }, options);
-        this.deps.health.recordSuccess(candidate.provider.id, candidate.keyId, result.latencyMs);
-        return { result: result.result, latencyMs: result.latencyMs, candidate };
-      } catch (error) {
-        const providerError =
-          error instanceof ProviderError
-            ? error
-            : new ProviderError('The provider call failed.', { retryable: true });
-        this.deps.health.recordFailure(candidate.provider.id, candidate.keyId, {
-          message: providerError.message,
-          authFailure: providerError.authFailure,
-          rateLimited: providerError.rateLimited,
-        });
-        attempts.push({
-          providerId: candidate.provider.id,
-          model: candidate.model.id,
-          keyId: candidate.keyId,
-          reason: providerError.message.slice(0, 200),
-        });
-        if (providerError.authFailure) failedSecrets.add(this.failureGroup(candidate));
-      }
-    }
-
-    throw new RoutingError(
-      'all_attempts_failed',
-      `Every candidate failed for model "${request.model}".`,
-      502,
-      attempts,
-    );
+  ): Promise<{
+    result: { object: string; data: Array<{ embedding: number[]; index: number }>; usage: { prompt_tokens: number; completion_tokens?: number }; model: string };
+    latencyMs: number;
+    candidate: RouteCandidate;
+    trace: RouteTrace;
+  }> {
+    const { value, candidate, trace } = await this.runWithFailover<{
+      result: { object: string; data: Array<{ embedding: number[]; index: number }>; usage: { prompt_tokens: number; completion_tokens?: number }; model: string };
+      latencyMs: number;
+    }>(request.model ?? '', 'embeddings', options, async (adapter, current, callOptions) => {
+      const result = await adapter.embed({ ...request, model: current.model.id }, callOptions);
+      return { value: { result: result.result, latencyMs: result.latencyMs }, latencyMs: result.latencyMs };
+    });
+    return { ...value, candidate, trace };
   }
 
-  /**
-   * Generate an image, trying candidates in ranked order.
-   *
-   * Failover is bounded by `routing.maxAttempts`.
-   */
+  /** Generate an image. */
   async imageGenerate(
     request: { prompt: string; size?: string; model?: string },
     options: ProviderCallOptions,
-  ): Promise<{ result: { url: string; b64_json?: string; revised_prompt?: string }; latencyMs: number; candidate: RouteCandidate }> {
-    const model = this.resolveRequestedModel(request.model);
-    const candidates = await this.candidates(model);
-    if (candidates.length === 0) {
-      throw new RoutingError(
-        'no_candidate',
-        `No enabled provider offers the free model "${request.model}".`,
-        404,
-      );
-    }
-
-    const maxAttempts = Math.min(this.deps.config.routing.maxAttempts, candidates.length);
-    const attempts: Array<{ providerId: string; model: string; keyId: string; reason: string }> = [];
-    const failedSecrets = new Set<string>();
-
-    for (const candidate of candidates.slice(0, maxAttempts)) {
-      if (failedSecrets.has(this.failureGroup(candidate))) continue;
-
-      try {
-        const adapter = await this.adapterFor(candidate);
-        const result = await adapter.imageGenerate({ ...request, model: candidate.model.id }, options);
-        this.deps.health.recordSuccess(candidate.provider.id, candidate.keyId, result.latencyMs);
-        return { result: result.result, latencyMs: result.latencyMs, candidate };
-      } catch (error) {
-        const providerError =
-          error instanceof ProviderError
-            ? error
-            : new ProviderError('The provider call failed.', { retryable: true });
-        this.deps.health.recordFailure(candidate.provider.id, candidate.keyId, {
-          message: providerError.message,
-          authFailure: providerError.authFailure,
-          rateLimited: providerError.rateLimited,
-        });
-        attempts.push({
-          providerId: candidate.provider.id,
-          model: candidate.model.id,
-          keyId: candidate.keyId,
-          reason: providerError.message.slice(0, 200),
-        });
-        if (providerError.authFailure) failedSecrets.add(this.failureGroup(candidate));
-      }
-    }
-
-    throw new RoutingError(
-      'all_attempts_failed',
-      `Every candidate failed for model "${request.model}".`,
-      502,
-      attempts,
-    );
+  ): Promise<{
+    result: { url: string; b64_json?: string; revised_prompt?: string };
+    latencyMs: number;
+    candidate: RouteCandidate;
+    trace: RouteTrace;
+  }> {
+    const { value, candidate, trace } = await this.runWithFailover<{
+      result: { url: string; b64_json?: string; revised_prompt?: string };
+      latencyMs: number;
+    }>(request.model ?? '', 'images', options, async (adapter, current, callOptions) => {
+      const result = await adapter.imageGenerate({ ...request, model: current.model.id }, callOptions);
+      return { value: { result: result.result, latencyMs: result.latencyMs }, latencyMs: result.latencyMs };
+    });
+    return { ...value, candidate, trace };
   }
 
-  /**
-   * Create a response using the Responses API, trying candidates in ranked order.
-   *
-   * Failover is bounded by `routing.maxAttempts`.
-   */
+  /** Create a response using the Responses API. */
   async responseCreate(
     request: {
       model: string;
@@ -637,55 +748,17 @@ export class Router {
       stream?: boolean;
     },
     options: ProviderCallOptions,
-  ): Promise<{ result: any; candidate: RouteCandidate }> {
-    const candidates = await this.candidates(request.model);
-
-    if (candidates.length === 0) {
-      throw new RoutingError(
-        'no_candidate',
-        `No enabled provider offers the free model "${request.model}".`,
-        404,
-      );
-    }
-
-    const maxAttempts = Math.min(this.deps.config.routing.maxAttempts, candidates.length);
-    const attempts: Array<{ providerId: string; model: string; keyId: string; reason: string }> = [];
-    const failedSecrets = new Set<string>();
-
-    for (const candidate of candidates.slice(0, maxAttempts)) {
-      if (failedSecrets.has(this.failureGroup(candidate))) continue;
-
-      try {
-        const adapter = await this.adapterFor(candidate);
+  ): Promise<{ result: unknown; candidate: RouteCandidate; trace: RouteTrace }> {
+    const { value, candidate, trace } = await this.runWithFailover<{ result: unknown }>(
+      request.model,
+      'chat',
+      options,
+      async (adapter, current, callOptions) => {
         const startedAt = Date.now();
-        const result = await adapter.responseCreate({ ...request, model: candidate.model.id }, options);
-        this.deps.health.recordSuccess(candidate.provider.id, candidate.keyId, Date.now() - startedAt);
-        return { result, candidate };
-      } catch (error) {
-        const providerError =
-          error instanceof ProviderError
-            ? error
-            : new ProviderError('The provider call failed.', { retryable: true });
-        this.deps.health.recordFailure(candidate.provider.id, candidate.keyId, {
-          message: providerError.message,
-          authFailure: providerError.authFailure,
-          rateLimited: providerError.rateLimited,
-        });
-        attempts.push({
-          providerId: candidate.provider.id,
-          model: candidate.model.id,
-          keyId: candidate.keyId,
-          reason: providerError.message.slice(0, 200),
-        });
-        if (providerError.authFailure) failedSecrets.add(this.failureGroup(candidate));
-      }
-    }
-
-    throw new RoutingError(
-      'all_attempts_failed',
-      `Every candidate failed for model "${request.model}".`,
-      502,
-      attempts,
+        const result = await adapter.responseCreate({ ...request, model: current.model.id }, callOptions);
+        return { value: { result }, latencyMs: Date.now() - startedAt };
+      },
     );
+    return { result: value.result, candidate, trace };
   }
 }

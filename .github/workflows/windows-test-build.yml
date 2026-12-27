@@ -128,14 +128,18 @@ jobs:
             }
             if (-not $health -or $health.status -ne "ok") { throw "Local health endpoint did not become ready." }
 
-            $bootstrap = Invoke-RestMethod "$base/admin/default-token" -TimeoutSec 5
-            if (-not $bootstrap.token) { throw "Admin bootstrap token was not available in the isolated test profile." }
-            if ($bootstrap.token -ne $previousAdminToken) { throw "Admin token did not survive the 1.1.3 to current-version upgrade." }
+            # The current build has no unauthenticated token route. The stored
+            # admin token must therefore have survived the upgrade through
+            # DPAPI, and the only way to prove that is to authenticate with the
+            # token the previous version issued.
+            if (-not $previousAdminToken) { throw "The previous version did not issue an admin token." }
+            $firstRunTokenFile = Join-Path $env:LOCALAPPDATA "LocalAIGateway\first-run-token.txt"
+            if (Test-Path $firstRunTokenFile) { throw "A first-run token was issued after the upgrade, so the stored admin token was lost." }
             Write-Host "PASS: upgrade from v1.1.3 preserved the existing DPAPI-backed admin token."
 
             $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
             $headers = @{ Origin = $base }
-            $login = Invoke-RestMethod "$base/admin/session" -Method Post -WebSession $session -Headers $headers -ContentType "application/json" -Body (@{ token = $bootstrap.token } | ConvertTo-Json -Compress) -TimeoutSec 5
+            $login = Invoke-RestMethod "$base/admin/session" -Method Post -WebSession $session -Headers $headers -ContentType "application/json" -Body (@{ token = $previousAdminToken } | ConvertTo-Json -Compress) -TimeoutSec 5
             if (-not $login.ok) { throw "Admin session login failed." }
             $settings = Invoke-RestMethod "$base/admin/settings" -WebSession $session -Headers $headers -TimeoutSec 5
             if (-not $settings.localOnly -or $settings.bindHost -ne "127.0.0.1") { throw "Authenticated admin settings did not confirm loopback-only mode." }
@@ -209,13 +213,22 @@ jobs:
               if ($proc.HasExited) { throw "MSI-installed gateway exited during startup (code $($proc.ExitCode))." }
             }
             if (-not $health -or $health.status -ne "ok") { throw "MSI-installed gateway did not become healthy." }
-            $bootstrap = Invoke-RestMethod "$base/admin/default-token" -TimeoutSec 5
-            if (-not $bootstrap.token) { throw "MSI-installed admin token was not created." }
+            # The admin token reaches the operator through the one-time file,
+            # never through an unauthenticated route.
+            $firstRunTokenFile = Join-Path $env:LOCALAPPDATA "LocalAIGateway\first-run-token.txt"
+            for ($i = 0; $i -lt 20 -and -not (Test-Path $firstRunTokenFile); $i++) { Start-Sleep -Milliseconds 500 }
+            if (-not (Test-Path $firstRunTokenFile)) { throw "The first-run admin token file was not created." }
+            $firstRunToken = (Get-Content $firstRunTokenFile -Raw).Trim()
+            if (-not $firstRunToken) { throw "MSI-installed admin token was not created." }
+            $legacy = $null
+            try { $legacy = Invoke-RestMethod "$base/admin/default-token" -TimeoutSec 5 } catch { $legacy = $null }
+            if ($legacy) { throw "The removed /admin/default-token route still answers." }
             $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
             $headers = @{ Origin = $base }
-            $login = Invoke-RestMethod "$base/admin/session" -Method Post -WebSession $session -Headers $headers -ContentType "application/json" -Body (@{ token = $bootstrap.token } | ConvertTo-Json -Compress) -TimeoutSec 5
+            $login = Invoke-RestMethod "$base/admin/session" -Method Post -WebSession $session -Headers $headers -ContentType "application/json" -Body (@{ token = $firstRunToken } | ConvertTo-Json -Compress) -TimeoutSec 5
             if (-not $login.ok) { throw "MSI-installed admin login failed." }
-            Write-Host "PASS: MSI install, process startup, localhost health and admin login."
+            if (Test-Path $firstRunTokenFile) { throw "The first-run token file survived a successful sign-in." }
+            Write-Host "PASS: MSI install, process startup, localhost health, admin login and one-time token removal."
 
             Stop-Process -Id $proc.Id -Force
             Wait-Process -Id $proc.Id -Timeout 10 -ErrorAction SilentlyContinue

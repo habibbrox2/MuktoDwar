@@ -13,6 +13,7 @@ import {
   AdminSessionStore,
   assertAdminAuth,
   clearAdminSessionCookie,
+  safeEqual,
   setAdminSessionCookie,
 } from '../security/auth.js';
 import { SecretStore } from '../security/secret-store.js';
@@ -20,13 +21,22 @@ import { Router } from '../providers/router.js';
 import type { GatewayConfig, ProviderConfig } from '../config/schema.js';
 import { modelEntrySchema, providerConfigSchema } from '../config/schema.js';
 import { PROVIDER_KINDS, catalogFor } from '../providers/catalog.js';
+import { registryView } from '../providers/registry.js';
 import { isSameOriginRequest } from '../security/localhost.js';
-import { adminTokenRotatedPath } from '../config/paths.js';
+import { adminTokenRotatedPath, firstRunTokenPath } from '../config/paths.js';
 import { pathExists } from '../config/paths.js';
-import { writeFileSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import { deriveSecretId, generateToken } from '../security/auth.js';
 import { GATEWAY_VERSION } from '../version.js';
 import { sendError } from './routes.js';
+import { registerSecretValue } from '../security/redact.js';
+import type { MetricsRecorder } from '../observability/metrics.js';
+import type { RateLimiter } from '../security/rate-limit.js';
+import { runDiagnostics } from '../providers/diagnostics.js';
+import { exportConfig, prepareImport, ConfigImportError } from '../config/transfer.js';
+import type { RouteRequirement } from '../providers/capabilities.js';
+import { routeHeader } from './routes.js';
+import { streamSse } from './sse.js';
 
 /** Dependencies of the admin routes. */
 export interface AdminRouteDependencies {
@@ -35,6 +45,14 @@ export interface AdminRouteDependencies {
   readonly secrets: SecretStore;
   readonly sessions: AdminSessionStore;
   readonly getRouter: () => Router;
+  /** Local usage metrics, exposed at GET /admin/analytics. */
+  readonly metrics: MetricsRecorder;
+  /** Shared limiter, so the token exchange is bounded. */
+  readonly rateLimiter: RateLimiter;
+  /** Injected clock, so diagnostics are deterministic in tests. */
+  readonly now?: () => number;
+  /** Injected transport, so diagnostics never touch the network in tests. */
+  readonly diagnosticsFetcher?: typeof fetch;
 }
 
 /** How many remote model ids are sent to the console in one response. */
@@ -134,22 +152,50 @@ export async function registerAdminRoutes(
       return;
     }
 
+    // Bound the guessing surface before the comparison runs. The bucket is
+    // shared by every local caller, and a failure locks it for progressively
+    // longer periods.
+    const clientKey = request.ip ?? 'loopback';
+    const admission = deps.rateLimiter.take('session', clientKey);
+    if (!admission.allowed) {
+      reply
+        .code(429)
+        .header('retry-after', String(admission.retryAfterSeconds))
+        .send({
+          error: {
+            message: `Too many authentication attempts. Try again in ${admission.retryAfterSeconds} second(s).`,
+            type: 'rate_limit_error',
+          },
+        });
+      return;
+    }
+
     const body = request.body as { token?: unknown } | undefined;
     const token = typeof body?.token === 'string' ? body.token : '';
     const adminRecords = deps.secrets.list().filter((record) => record.kind === 'admin-token');
     const first = adminRecords[0];
-    if (!first || !token) {
-      reply.code(401).send({ error: { message: 'The admin token is not valid.', type: 'authentication_error' } });
+    const expected = first ? await deps.secrets.get(first.id).catch(() => null) : null;
+    // Constant-time comparison, matching every other credential check.
+    if (!first || !token || !expected || !safeEqual(expected, token)) {
+      const lockout = deps.rateLimiter.penalise('session', clientKey);
+      reply.code(401).header('retry-after', String(Math.max(1, lockout))).send({
+        error: { message: 'The admin token is not valid.', type: 'authentication_error' },
+      });
       return;
     }
-    const expected = await deps.secrets.get(first.id).catch(() => null);
-    if (!expected || expected !== token) {
-      reply.code(401).send({ error: { message: 'The admin token is not valid.', type: 'authentication_error' } });
-      return;
-    }
+    deps.rateLimiter.forgive('session', clientKey);
 
     const sessionId = deps.sessions.issue();
     setAdminSessionCookie(reply, sessionId, false);
+
+    // The one-time first-run file has served its purpose. Deleting it here
+    // means a credential left on disk cannot outlive its first use.
+    try {
+      if (await pathExists(firstRunTokenPath())) rmSync(firstRunTokenPath(), { force: true });
+    } catch {
+      // Best effort: the file is already restricted to this user.
+    }
+
     reply.send({ ok: true });
   });
 
@@ -226,43 +272,6 @@ export async function registerAdminRoutes(
     });
   });
 
-  /** Return the gateway token for admin-side tooling (e.g. the API playground). */
-  app.get('/admin/gateway-token', async (request: FastifyRequest, reply: FastifyReply) => {
-    if (!(await guard(request, reply))) return;
-    const records = deps.secrets.list().filter((record) => record.kind === 'gateway-token');
-    const first = records[0];
-    if (!first) {
-      reply.code(404).send({ error: { message: 'No gateway token exists yet.', type: 'not_found' } });
-      return;
-    }
-    const token = await deps.secrets.get(first.id).catch(() => null);
-    if (!token) {
-      reply.code(404).send({ error: { message: 'The gateway token could not be read.', type: 'not_found' } });
-      return;
-    }
-    reply.send({ token });
-  });
-
-  /** Return the initial admin token until it has been rotated. */
-  app.get('/admin/default-token', async (_request: FastifyRequest, reply: FastifyReply) => {
-    if (await pathExists(adminTokenRotatedPath())) {
-      reply.code(204).send();
-      return;
-    }
-    const adminRecords = deps.secrets.list().filter((record) => record.kind === 'admin-token');
-    const first = adminRecords[0];
-    if (!first) {
-      reply.code(204).send();
-      return;
-    }
-    const token = await deps.secrets.get(first.id).catch(() => null);
-    if (!token) {
-      reply.code(204).send();
-      return;
-    }
-    reply.send({ token });
-  });
-
   /**
    * The provider catalogue: what the gateway knows about each provider and
    * which models are confirmed free.
@@ -283,6 +292,10 @@ export async function registerAdminRoutes(
           caveats: catalog.caveats,
           docsUrl: catalog.docsUrl,
           shipStatus: catalog.shipStatus,
+          // Transport facts from the registry: auth strategy, documented
+          // capabilities, parameter quirks and the network policy applied to
+          // this provider's base URL.
+          registry: registryView(kind),
           models: catalog.models.map((model) => ({
             id: model.id,
             free: model.free,
@@ -290,6 +303,7 @@ export async function registerAdminRoutes(
             contextWindow: model.contextWindow ?? null,
             maxOutputTokens: model.maxOutputTokens ?? null,
             source: model.source,
+            capabilities: registryView(kind).capabilities,
           })),
         };
       }),
@@ -436,10 +450,12 @@ export async function registerAdminRoutes(
       }
 
       if (removeKeyId) {
+        // Resolve the secret id *before* filtering: looking it up in the
+        // already-filtered array always missed, so the ciphertext was never
+        // removed and stayed on disk forever.
+        const removed = base.keys.find((key) => key.id === removeKeyId);
         base.keys = base.keys.filter((key) => key.id !== removeKeyId);
-        await deps.secrets.remove(
-          base.keys.find((key) => key.id === removeKeyId)?.secretId ?? '',
-        );
+        if (removed) await deps.secrets.remove(removed.secretId);
       }
 
       if (apiKey !== undefined) {
@@ -620,6 +636,7 @@ export async function registerAdminRoutes(
     const existing = deps.secrets.list().find((record) => record.kind === 'gateway-token');
     if (existing) await deps.secrets.remove(existing.id);
     await deps.secrets.set(secretId, 'gateway-token', token, 'Gateway token');
+    registerSecretValue(token);
     reply.send({ token });
   });
 
@@ -631,9 +648,232 @@ export async function registerAdminRoutes(
     const existing = deps.secrets.list().find((record) => record.kind === 'admin-token');
     if (existing) await deps.secrets.remove(existing.id);
     await deps.secrets.set(secretId, 'admin-token', token, 'Admin token');
+    registerSecretValue(token);
     writeFileSync(adminTokenRotatedPath(), new Date().toISOString(), { mode: 0o600 });
-    // Force re-authentication everywhere.
+    // Force re-authentication everywhere: the old token is dead, so every
+    // session issued against it must die with it.
+    deps.sessions.revokeAll();
+    clearAdminSessionCookie(reply);
     reply.send({ token });
+  });
+
+  /**
+   * Reveal the gateway token, on an explicit operator action.
+   *
+   * The console never fetches this on load: the playground runs server-side
+   * and needs no token, and client snippets use a placeholder. This endpoint
+   * exists so an operator can copy their own credential into a client, and it
+   * is protected by the admin session, the same-origin check, the admin
+   * read bucket and a `no-store` cache directive.
+   */
+  app.get('/admin/tokens/gateway/reveal', async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!(await guard(request, reply))) return;
+    reply.header('cache-control', 'no-store');
+    const records = deps.secrets.list().filter((record) => record.kind === 'gateway-token');
+    const first = records[0];
+    if (!first) {
+      reply.code(404).send({ error: { message: 'No gateway token exists yet.', type: 'not_found' } });
+      return;
+    }
+    const token = await deps.secrets.get(first.id).catch(() => null);
+    if (!token) {
+      reply.code(404).send({ error: { message: 'The gateway token could not be read.', type: 'not_found' } });
+      return;
+    }
+    reply.send({ token });
+  });
+
+  /**
+   * Local usage analytics.
+   *
+   * Counts, durations and identifiers only. No prompt, response, header or
+   * credential is ever retained by the recorder, so this endpoint cannot
+   * become a content leak.
+   */
+  app.get('/admin/analytics', async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!(await guard(request, reply))) return;
+    reply.send({
+      ...deps.metrics.snapshot(),
+      limits: deps.rateLimiter.snapshot(),
+      gatewayVersion: GATEWAY_VERSION,
+    });
+  });
+
+  /** Clear the analytics counters. */
+  app.post('/admin/analytics/reset', async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!(await guard(request, reply))) return;
+    deps.metrics.reset();
+    reply.send({ ok: true, analytics: deps.metrics.snapshot() });
+  });
+
+  /**
+   * Run provider diagnostics.
+   *
+   * One bounded model listing per enabled provider. No prompt tokens are
+   * spent and no credential is returned.
+   */
+  app.get('/admin/diagnostics', async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!(await guard(request, reply))) return;
+    const report = await runDiagnostics({
+      config: deps.getConfig(),
+      secrets: deps.secrets,
+      health: deps.getRouter().health,
+      ...(deps.diagnosticsFetcher === undefined ? {} : { fetcher: deps.diagnosticsFetcher }),
+      ...(deps.now === undefined ? {} : { now: deps.now }),
+    });
+    reply.send(report);
+  });
+
+  /**
+   * Explain how a model would be routed, without contacting anything.
+   *
+   * This is the transparency contract: an operator can see every candidate,
+   * the signal behind its score, and the reason each rejected candidate was
+   * rejected.
+   */
+  app.get('/admin/routing/explain', async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!(await guard(request, reply))) return;
+    const query = request.query as { model?: string; route?: string };
+    const requirement =
+      query.route === 'embeddings' || query.route === 'images' ? query.route : 'chat';
+    const model = (query.model ?? '').trim();
+    try {
+      reply.send(await deps.getRouter().explain(model, requirement as RouteRequirement));
+    } catch (error) {
+      sendError(reply, error);
+    }
+  });
+
+  /**
+   * Export the configuration.
+   *
+   * The document carries no key material and no secret ids, so it is safe to
+   * commit to a private repository or copy to another machine.
+   */
+  app.get('/admin/config/export', async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!(await guard(request, reply))) return;
+    const document = exportConfig(deps.getConfig());
+    reply.header('content-disposition', 'attachment; filename="muktodwar-config.json"');
+    reply.send(document);
+  });
+
+  /**
+   * Import a configuration export.
+   *
+   * Validation runs first, the running configuration is only replaced once
+   * the whole document is accepted, and stored API keys are never touched.
+   */
+  app.post('/admin/config/import', async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!(await guard(request, reply))) return;
+    const body = request.body as { document?: unknown; dryRun?: boolean } | undefined;
+    if (!body || body.document === undefined) {
+      reply.code(400).send({ error: { message: 'A "document" field is required.', type: 'bad_request' } });
+      return;
+    }
+    const current = deps.getConfig();
+    const knownSecretIds = new Set(deps.secrets.list().map((record) => record.id));
+    try {
+      const { config, summary } = prepareImport(body.document, current, {
+        hasSecret: (secretId) => knownSecretIds.has(secretId),
+      });
+      if (body.dryRun === true) {
+        reply.send({ ok: true, dryRun: true, summary });
+        return;
+      }
+      const saved = await deps.updateConfig(config);
+      reply.send({ ok: true, dryRun: false, summary, config: sanitiseConfig(saved) });
+    } catch (error) {
+      if (error instanceof ConfigImportError) {
+        reply.code(400).send({ error: { message: error.message, type: 'invalid_config', issues: error.issues } });
+        return;
+      }
+      sendError(reply, error);
+    }
+  });
+
+  /**
+   * Run a playground request server-side.
+   *
+   * The console used to fetch the gateway token and call `/v1` from the
+   * browser, which put the root API credential in frontend code. This route
+   * resolves the same router in-process instead: the token never leaves the
+   * server, and the snippet the operator copies contains a placeholder.
+   */
+  app.post('/admin/playground/chat', async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!(await guard(request, reply))) return;
+
+    const body = (request.body ?? {}) as {
+      model?: unknown;
+      stream?: unknown;
+      temperature?: unknown;
+      system?: unknown;
+      messages?: unknown;
+    };
+
+    const messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }> = [];
+    if (typeof body.system === 'string' && body.system.trim() !== '') {
+      messages.push({ role: 'system', content: body.system.slice(0, 20_000) });
+    }
+    if (Array.isArray(body.messages)) {
+      for (const entry of body.messages.slice(0, 32)) {
+        const message = entry as { role?: unknown; content?: unknown };
+        if (typeof message.content !== 'string') continue;
+        const role = message.role === 'assistant' ? 'assistant' : 'user';
+        messages.push({ role, content: message.content.slice(0, 60_000) });
+      }
+    }
+    if (messages.filter((message) => message.role !== 'system').length === 0) {
+      reply.code(400).send({ error: { message: 'At least one user message is required.', type: 'bad_request' } });
+      return;
+    }
+
+    const model = typeof body.model === 'string' ? body.model.slice(0, 200) : '';
+    const temperature =
+      typeof body.temperature === 'number' && body.temperature >= 0 && body.temperature <= 2
+        ? body.temperature
+        : undefined;
+    const streaming = body.stream === true;
+    const config = deps.getConfig();
+    const router = deps.getRouter();
+    const signal = request.raw.signal ?? new AbortController().signal;
+    const timeoutMs = streaming ? config.gateway.streamTimeoutMs : config.gateway.requestTimeoutMs;
+    const startedAt = Date.now();
+    {
+      const chatRequest = {
+        // An empty model is the gateway's documented "pick the best free
+        // model" case, which the router resolves through the same allowlist.
+        model,
+        messages,
+        ...(temperature === undefined ? {} : { temperature }),
+        stream: streaming,
+      };
+
+      try {
+        if (streaming) {
+          const { result, candidate, trace } = await router.stream(chatRequest, { signal, timeoutMs });
+          reply.header('x-muktodwar-route', routeHeader(candidate.provider.id, candidate.model.id, trace.attempts.length));
+          await streamSse(reply, result, { signal, idleTimeoutMs: config.gateway.streamIdleTimeoutMs });
+          return;
+        }
+
+        const { result, candidate, trace } = await router.complete(chatRequest, { signal, timeoutMs });
+        reply.send({
+          ...result.body,
+          model: candidate.model.id,
+          muktodwar: {
+            providerId: candidate.provider.id,
+            providerLabel: candidate.provider.label,
+            keyId: candidate.keyId,
+            attempts: trace.attempts.length + 1,
+            latencyMs: Date.now() - startedAt,
+            decision: trace.decision,
+            eligible: trace.eligible,
+          },
+        });
+      } catch (error) {
+        sendError(reply, error);
+      }
+    }
   });
 }
 

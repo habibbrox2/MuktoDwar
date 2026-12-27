@@ -44,8 +44,23 @@ export interface KeyHealth {
   probing: boolean;
   /** Epoch milliseconds of the most recent outcome. */
   lastOutcomeAt: number;
+  /** Epoch milliseconds of the most recent success, or 0 when there is none. */
+  lastSuccessAt: number;
   /** The most recent error, for diagnostics. */
   lastError: string | undefined;
+}
+
+/**
+ * Per-key overrides of the global health policy.
+ *
+ * A key may carry its own `failureThreshold` and `cooldownMs` in the
+ * configuration. Before this existed those fields were validated, stored and
+ * displayed, and then ignored — the tracker always used the global routing
+ * values.
+ */
+export interface FailurePolicy {
+  readonly failureThreshold?: number | undefined;
+  readonly cooldownMs?: number | undefined;
 }
 
 /** Configuration for the health tracker. */
@@ -95,6 +110,7 @@ export class HealthTracker {
         breakerFailures: 0,
         probing: false,
         lastOutcomeAt: 0,
+        lastSuccessAt: 0,
         lastError: undefined,
       };
       this.states.set(id, state);
@@ -121,6 +137,23 @@ export class HealthTracker {
     return state.breakerOpenUntil > 0 && state.breakerOpenUntil <= now && !state.probing;
   }
 
+  /**
+   * Claim the single half-open probe for an open circuit breaker.
+   *
+   * Without this, every request in flight when the open period elapsed would
+   * probe the provider simultaneously, which is exactly the traffic the
+   * breaker is supposed to stop. One probe at a time; the winner's outcome
+   * decides whether the breaker closes.
+   */
+  beginProbe(providerId: string, keyId: string, now = Date.now()): boolean {
+    const state = this.state(providerId, keyId);
+    if (state.breakerOpenUntil === 0) return false;
+    if (state.breakerOpenUntil > now) return false;
+    if (state.probing) return false;
+    state.probing = true;
+    return true;
+  }
+
   /** Record a successful call. */
   recordSuccess(providerId: string, keyId: string, latencyMs: number): void {
     const state = this.state(providerId, keyId);
@@ -131,6 +164,7 @@ export class HealthTracker {
     state.breakerOpenUntil = 0;
     state.probing = false;
     state.lastOutcomeAt = Date.now();
+    state.lastSuccessAt = Date.now();
     state.lastError = undefined;
 
     if (latencyMs >= 0 && latencyMs <= MAX_LATENCY_SAMPLE_MS) {
@@ -150,7 +184,17 @@ export class HealthTracker {
     providerId: string,
     keyId: string,
     error: { message: string; authFailure?: boolean; rateLimited?: boolean },
+    policy: FailurePolicy = {},
   ): void {
+    // A key may carry its own thresholds. Both policies protect the same
+    // shared quota, so the more conservative one wins: whichever side says
+    // "this key should rest" is obeyed. That keeps a deliberately strict
+    // global policy effective while letting a per-key override tighten it.
+    const failureThreshold = Math.min(
+      policy.failureThreshold ?? Number.POSITIVE_INFINITY,
+      this.options.failureThreshold,
+    );
+    const cooldownMs = Math.min(policy.cooldownMs ?? Number.POSITIVE_INFINITY, this.options.cooldownMs);
     const state = this.state(providerId, keyId);
     state.failures += 1;
     state.lastOutcomeAt = Date.now();
@@ -158,7 +202,7 @@ export class HealthTracker {
 
     if (error.authFailure) {
       // Put the key into a long cooldown; it will not recover on its own.
-      state.cooldownUntil = Date.now() + this.options.cooldownMs * 10;
+      state.cooldownUntil = Date.now() + cooldownMs * 10;
       state.consecutiveFailures += 1;
       state.breakerFailures += 1;
       return;
@@ -167,8 +211,8 @@ export class HealthTracker {
     state.consecutiveFailures += 1;
     state.breakerFailures += 1;
 
-    if (state.consecutiveFailures >= this.options.failureThreshold) {
-      state.cooldownUntil = Date.now() + this.options.cooldownMs;
+    if (state.consecutiveFailures >= failureThreshold) {
+      state.cooldownUntil = Date.now() + cooldownMs;
     }
     if (state.breakerFailures >= this.options.breakerThreshold) {
       state.breakerOpenUntil = Date.now() + this.options.breakerOpenMs;

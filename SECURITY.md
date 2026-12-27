@@ -142,14 +142,78 @@ The driver sits behind the small `DpapiDriver` interface (`id`, `protect`, `unpr
 - `assertLoopbackBind()` re-checks at boot as defence in depth.
 - Every request must carry a loopback `Host` header or it is rejected with **421**. This is the DNS-rebinding control: a remote page resolving an attacker domain to `127.0.0.1` would otherwise present that domain as the Host.
 - `trustProxy: false`, so `X-Forwarded-For` cannot influence anything.
-- Outbound calls go only to the base URLs in the provider catalog (or an administrator-supplied override).
+- **Rate limiting** on every surface: `/v1/*` (20 burst, 1/s refill), `/admin`
+  reads (60/min), `/admin` writes (30/min). A rejected request carries
+  `Retry-After` and an OpenAI-shaped body. The limits exist because loopback is
+  shared with every other local process: without them, a hostile local script
+  could drain the free-tier quota your key is attached to.
+- **Outbound URL policy** (`src/security/safe-url.ts`), applied before a single
+  byte leaves the process — in the adapter, the router and diagnostics alike:
+  - scheme must be `http` or `https`;
+  - no credentials in the URL, no fragment, no absurd length;
+  - unspecified (`0.0.0.0`, `::`), link-local, multicast and **cloud metadata**
+    addresses are always refused;
+  - private ranges are refused unless the provider kind is explicitly
+    self-hosted;
+  - loopback and cleartext are refused unless the provider is a documented local
+    one (Ollama, LM Studio);
+  - a public endpoint must use `https`, because a cleartext URL would expose the
+    provider key on the wire.
+
+  This closes the SSRF path that let a configured or admin-supplied `baseUrl`
+  reach `169.254.169.254` or an internal service.
 
 ## Authentication
 
 - **Gateway token** — required on `/v1/*`. Issued randomly on first run, stored DPAPI-encrypted, sent as `Authorization: Bearer <token>`. Compared with `timingSafeEqual`.
-- **Admin token** — required on `/admin/*`. Exchanged **once** for an httpOnly, `SameSite=strict` session cookie so the token itself never reaches browser storage. Sessions live 12 hours and can be revoked.
+- **Admin token** — required on `/admin/*`. Exchanged **once** for an httpOnly, `SameSite=strict` session cookie so the token itself never reaches browser storage. Sessions live 12 hours and can be revoked; **rotating the admin token revokes every live session**.
 - **No token configured → 503**, not a silent bypass.
 - State-changing admin requests additionally require a loopback `Origin`.
+- **Constant-time comparison** everywhere, including the session exchange. A
+  rejected exchange is counted, and repeated failures lock the caller out with
+  `429` and `Retry-After` — the admin token is not brute-forceable at local
+  speed.
+- **No route returns a credential, with one deliberate exception.**
+  `GET /admin/tokens/gateway/reveal` returns the gateway token to an
+  authenticated administrator session with `Cache-Control: no-store`. It exists
+  so the operator can copy their own token without a trip to `secrets.json`.
+  The two routes that used to return credentials without authentication —
+  `GET /admin/default-token` and `GET /admin/gateway-token` — are removed.
+
+## First-run token handoff
+
+The first administrator token must reach the operator without landing in a log
+or a file that outlives its purpose:
+
+1. It is printed **once** in the console window, after
+   `registerSecretValue()`, so no later log line can echo it.
+2. A copy is written to
+   `%LOCALAPPDATA%\LocalAIGateway\first-run-token.txt`, restricted to the
+   current user (`restrictToCurrentUser`).
+3. It is **deleted the moment a sign-in succeeds**, and pruned after 24 hours if
+   it never is.
+4. It is never written to the log file. (In 1.1.x it was, in plaintext.)
+
+## Console hardening
+
+The console is served with:
+
+- a strict `Content-Security-Policy`: `default-src 'self'`, `script-src 'self'`
+  with **no** `unsafe-inline` (no inline script, no inline handler),
+  `style-src 'self' 'unsafe-inline'` (only for the theme/motion toggles'
+  style attributes), `img-src 'self' data:`, `font-src 'self'`,
+  `object-src 'none'`, `frame-ancestors 'none'`, `base-uri 'none'`,
+  `form-action 'none'`;
+- `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy`,
+  `Cross-Origin-Resource-Policy`, and `Permissions-Policy` denying device APIs;
+- no inline script, no inline event handler, no remote asset — the fonts are
+  first-party, so opening the console makes no outbound request at all.
+
+The gateway token is **not** embedded in the page or sent to it on load. Copyable
+snippets show the placeholder `<your-gateway-token>` until the operator presses
+**Reveal**, and the playground runs server-side through the admin session, so it
+needs no token in the browser.
 
 ## Logging
 
@@ -159,6 +223,20 @@ Every log line passes through `redactValue()`:
 2. **Pattern redaction** — `sk-…`, `AIza…`, `Bearer …`, `api_key:`/`token:`/`password:` fields, `?token=` query params, and JWTs.
 
 Request logs record only method, path (query stripped), status and duration. Fastify's `req` serializer is overridden to the same redacted summary. Upstream **stderr is never surfaced**.
+
+The **file** log is written through `LogFileSink`, which applies the same
+redaction, buffers writes (it no longer calls `appendFileSync` per line from
+inside `process.stdout.write`), and rotates on a size cap with a bounded number
+of files. The terminal stream stays unredacted because the operator watching it
+needs to read the errors; the file is the artifact that gets pasted into an
+issue, so the file is the one that is scrubbed.
+
+**Analytics retain no content.** `MetricsRecorder` keeps counters, durations,
+provider and model identifiers, outcome classes and the last 50 routing
+decisions. It never stores a prompt, a completion, a message, a header or a
+credential, and estimated and provider-reported token counts are never summed.
+A test asserts the snapshot's field set so a future addition cannot quietly
+introduce content.
 
 ## Data at rest
 
@@ -170,6 +248,34 @@ Request logs record only method, path (query stripped), status and duration. Fas
 All writes are atomic (temp file in the same directory → `fsync` → `rename`), so a crash cannot leave a half-written document. Nothing is written to the repository directory at runtime; `.gitignore` excludes state, `dist/`, `node_modules/` and logs.
 
 **No secret is ever committed.** The repo contains no key material; keys live only in `secrets.json` under `%LOCALAPPDATA%`, outside the project.
+
+## Supply chain
+
+- **`npm run check:secrets`** runs inside `npm run verify`, so CI fails if a
+  credential shape (OpenAI-style key, GitHub token, AWS key id, Google key,
+  Slack token, private-key block) appears in a tracked file. It reports a
+  location and a kind, never the value, so a CI log cannot become the leak.
+  Legitimate fixtures are allow-listed by file, one line at a time.
+- **`npm audit --omit=dev --audit-level=high`** gates CI on shipped
+  dependencies; the full audit is reported without failing the build.
+- Releases are built from a tag by `.github/workflows/release.yml`, and the
+  manifest reports the signing state honestly (`authenticode: NotSigned` when
+  no certificate is available).
+
+### Known dependency advisories
+
+Two moderate advisories remain in the shipped tree as of 1.2.0:
+
+| Package | Advisory | Assessment |
+| --- | --- | --- |
+| `glob` 9.0.0–14.0.5 | `GHSA-qxr8-q827-836c` — brace expansion not bounded by `braceExpandMax` | reached via `@fastify/static`; a hostile *glob pattern* in a static route is not attacker-controllable here, because the console's routes are fixed |
+| `minimatch` 7.0.0–11.0.7 | `GHSA-g3hv-75wg-m249`, `GHSA-c859-jr93-m5j4` — DoS via globparts amplification, `escape()` mismatch | same path |
+
+No fixed version is available without a breaking upgrade of the static-file
+plugin. They are denial-of-service shapes in pattern parsing, on a loopback-only
+server that already has a rate limiter, so the exposure is accepted and tracked
+rather than silently ignored. `semver@7.8.5` (ReDoS in range parsing) was
+upgraded to `7.8.6` in this release, which removed the third advisory.
 
 ## Reporting
 

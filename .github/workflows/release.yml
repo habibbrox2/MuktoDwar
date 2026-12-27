@@ -33,8 +33,11 @@ jobs:
           WINDOWS_SIGNING_CERT_THUMBPRINT: ${{ secrets.WINDOWS_SIGNING_CERT_THUMBPRINT }}
         run: ./scripts/provision-publisher-pin.ps1
 
-      - name: Verify
+      - name: Verify (typecheck + secret scan + tests + build + version)
         run: npm run verify
+
+      - name: Dependency audit (shipped dependencies)
+        run: npm audit --omit=dev --audit-level=high
 
       - name: Build SEA executable
         run: npm run build:sea

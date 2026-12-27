@@ -13,16 +13,17 @@
  * in plaintext and never returned by an API endpoint.
  */
 
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { ConfigStore } from './config/store.js';
-import { ensureStateDir, adminTokenRotatedPath } from './config/paths.js';
+import { ensureStateDir, adminTokenRotatedPath, firstRunTokenPath, restrictToCurrentUser } from './config/paths.js';
 import { HealthTracker } from './providers/health.js';
 import { catalogFor } from './providers/catalog.js';
 import { PowerShellDpapiDriver, assertDpapiScriptUsable, findDpapiScript, findPowerShell } from './security/dpapi.js';
 import { SecretStore } from './security/secret-store.js';
 import { AdminSessionStore, deriveSecretId, generateToken } from './security/auth.js';
 import { assertLoopbackBind } from './security/localhost.js';
+import { LogFileSink } from './observability/logging.js';
 import { registerSecretValue } from './security/redact.js';
 import { buildApp } from './app.js';
 import { fetchLatestRelease } from './update/releases.js';
@@ -68,10 +69,15 @@ async function ensureTokens(secrets: SecretStore): Promise<void> {
   if (!admin) {
     const token = generateToken(32);
     await secrets.set(deriveSecretId('adt', token), 'admin-token', token, 'Admin token');
+    // Register before printing so the file log records [REDACTED] while the
+    // terminal still shows the real value to the operator.
     registerSecretValue(token);
+    const handoff = await writeFirstRunToken(token);
     console.log('');
     console.log('  Administrator token (shown once — copy it now):');
     console.log(`  ${token}`);
+    if (handoff) console.log(`  Also saved to: ${handoff}`);
+    console.log('  The saved copy is deleted by the first successful sign-in.');
     console.log('');
   }
 }
@@ -160,6 +166,77 @@ async function ensureDefaultProviders(configStore: ConfigStore): Promise<void> {
   });
 }
 
+/**
+ * Install the file log sink.
+ *
+ * Failure is not fatal: the gateway must still start if the log directory is
+ * read-only, because logging is an aid, not a requirement.
+ */
+async function installFileLogging(): Promise<LogFileSink> {
+  const base = process.env.LOCALAPPDATA || process.env.TEMP || '.';
+  const sink = new LogFileSink({ directory: `${base}\\MuktoDwar\\logs` });
+  try {
+    await sink.open();
+  } catch {
+    // The sink silently drops writes when its directory is unavailable.
+  }
+
+  const originalStdout = process.stdout.write.bind(process.stdout);
+  const originalStderr = process.stderr.write.bind(process.stderr);
+  process.stdout.write = ((chunk: unknown, ...rest: unknown[]): boolean => {
+    try {
+      sink.write(String(chunk));
+    } catch {
+      // Never let logging break a write.
+    }
+    return (originalStdout as (...args: unknown[]) => boolean)(chunk, ...rest);
+  }) as typeof process.stdout.write;
+  process.stderr.write = ((chunk: unknown, ...rest: unknown[]): boolean => {
+    try {
+      sink.write(String(chunk));
+    } catch {
+      // Never let logging break a write.
+    }
+    return (originalStderr as (...args: unknown[]) => boolean)(chunk, ...rest);
+  }) as typeof process.stderr.write;
+
+  return sink;
+}
+
+/**
+ * Write the one-time first-run token file.
+ *
+ * The console needs the administrator token exactly once. It used to fetch it
+ * from an unauthenticated endpoint, which handed the root credential to any
+ * local process; this file is readable only by the current user and is
+ * deleted by the first successful sign-in (or after 24 hours).
+ *
+ * @returns the path written, or null when the file could not be created.
+ */
+async function writeFirstRunToken(token: string): Promise<string | null> {
+  try {
+    const target = firstRunTokenPath();
+    await ensureStateDir();
+    writeFileSync(target, `${token}\n`, { mode: 0o600, flag: 'w' });
+    await restrictToCurrentUser(target);
+    return target;
+  } catch {
+    return null;
+  }
+}
+
+/** Delete a stale first-run token file left behind by an earlier session. */
+function pruneStaleFirstRunToken(): void {
+  try {
+    const target = firstRunTokenPath();
+    if (!existsSync(target)) return;
+    const ageMs = Date.now() - statSync(target).mtimeMs;
+    if (ageMs > 24 * 60 * 60 * 1000) unlinkSync(target);
+  } catch {
+    // Best effort only.
+  }
+}
+
 /** Start the gateway. */
 function isProcessAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
@@ -167,16 +244,15 @@ function isProcessAlive(pid: number): boolean {
 
 async function main(): Promise<void> {
   // Set up file logging.
-  try {
-    const _fs = await import('node:fs');
-    const _logDir = (process.env.LOCALAPPDATA || process.env.TEMP || '.') + '\\MuktoDwar\\logs';
-    _fs.mkdirSync(_logDir, { recursive: true });
-    const _logFile = _logDir + '\\muktodwar-' + new Date().toISOString().slice(0, 10) + '.log';
-    const _origStdout = process.stdout.write.bind(process.stdout);
-    const _origStderr = process.stderr.write.bind(process.stderr);
-    process.stdout.write = (chunk: any, ...args: any[]) => { try { _fs.appendFileSync(_logFile, String(chunk)); } catch { /* ignore */ } return _origStdout(chunk, ...args); };
-    process.stderr.write = (chunk: any, ...args: any[]) => { try { _fs.appendFileSync(_logFile, String(chunk)); } catch { /* ignore */ } return _origStderr(chunk, ...args); };
-  } catch { /* ignore */ }
+  //
+  // The sink redacts every line before it touches the disk, buffers writes so
+  // the event loop is never blocked on a synchronous append, and rotates at a
+  // size cap. The terminal still receives the unredacted stream: the operator
+  // is its intended reader, and a first-run token must be readable there.
+  const sink = await installFileLogging();
+  process.on('exit', () => {
+    void sink.close();
+  });
 
   // Background update check (non-blocking). Only validated, allowlisted
   // release metadata reaches the authenticated admin update-check endpoint.
@@ -201,9 +277,19 @@ async function main(): Promise<void> {
   try { _mkdir(_join(lockDir, 'MuktoDwar'), { recursive: true }); _write(lockPath, String(process.pid), 'utf8'); } catch { /* ignore */ }
 
   await ensureStateDir();
+  pruneStaleFirstRunToken();
 
   const configStore = new ConfigStore();
-  const config = await configStore.load();
+  // Recovery is deliberate here: an update must never leave an installation
+  // unable to start because of a single unreadable file. The broken document
+  // is quarantined beside the original and the console reports it.
+  const config = await configStore.load({ recover: true });
+  if (configStore.recovery !== null) {
+    console.error('');
+    console.error('  Configuration recovery:');
+    console.error(`  ${configStore.recovery}`);
+    console.error('');
+  }
 
   // Fail closed before anything else happens.
   assertLoopbackBind(config.gateway.host);
@@ -291,22 +377,29 @@ async function main(): Promise<void> {
   }
 }
 
+/**
+ * Start the gateway, retrying only while it has not yet bound its port.
+ *
+ * Retrying after a successful `listen` would re-register signal handlers and
+ * fight the previous listener for port 8787, which turns one clean failure
+ * into a five-iteration port-in-use loop.
+ */
 async function runWithCrashRecovery(): Promise<void> {
   let attempts = 0;
   while (true) {
     try {
       await main();
-      break;
+      return;
     } catch (error) {
       attempts += 1;
-      console.error('The gateway crashed (attempt ' + attempts + '):');
+      console.error('The gateway failed to start (attempt ' + attempts + '):');
       console.error(error instanceof Error ? error.message : String(error));
-      if (attempts >= 5) {
-        console.error('Too many crashes, giving up.');
+      if (attempts >= 3) {
+        console.error('Giving up. Check that no other MuktoDwar instance is running.');
         process.exit(1);
       }
-      console.log('Restarting in 2 seconds...');
-      await new Promise((r) => setTimeout(r, 2000));
+      console.log('Retrying in 2 seconds...');
+      await new Promise((resolve) => setTimeout(resolve, 2000));
     }
   }
 }

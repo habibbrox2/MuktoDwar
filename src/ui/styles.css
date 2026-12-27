@@ -1361,3 +1361,173 @@ body {
 @media(forced-colors:active) {
   .tab[aria-selected="true"],.btn--primary { outline:1px solid ButtonText; }
 }
+
+/* ==================================================================
+   Analytics, diagnostics and theming (v1.2.0)
+
+   These rules are additive: the existing components are untouched. The
+   light theme overrides only the colour custom properties, so every
+   component keeps its layout and its contrast pairing.
+   ================================================================== */
+
+/* ---------- Light theme ----------
+   Selected explicitly from the header toggle, or inherited from the
+   operating system on first visit. Both palettes keep body text at or
+   above 4.5:1 contrast against their background. */
+
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg: #f5f8fc;
+  --bg-raised: #ffffff;
+  --bg-sunken: #eaf0f8;
+  --line: #c3d3ea;
+  --line-soft: #d9e4f2;
+  --text: #0d1a2b;
+  --text-dim: #3c4f6b;
+  --text-faint: #5b6f8c;
+  --accent: #0b57d0;
+  --accent-violet: #6d28d9;
+  --accent-glow: #1d4ed8;
+  --accent-ink: #ffffff;
+  --ok: #0f7a52;
+  --warn: #8a5a00;
+  --bad: #b3261e;
+  --idle: #5b6f8c;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+}
+
+/* ---------- Stat grid ---------- */
+
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: var(--gap);
+  margin: 12px 0 18px;
+}
+
+.stat {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+}
+
+.stat__label {
+  font-size: 0.72rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.stat__value {
+  font-family: var(--mono);
+  font-size: 1.25rem;
+  color: var(--text);
+}
+
+.stat__hint {
+  font-size: 0.72rem;
+  color: var(--text-faint);
+}
+
+/* ---------- Tables ---------- */
+
+.table-wrap {
+  overflow-x: auto;
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.data-table th,
+.data-table td {
+  padding: 7px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--line-soft);
+  vertical-align: top;
+}
+
+.data-table th {
+  font-size: 0.72rem;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  font-weight: 600;
+}
+
+.data-table tbody tr:hover {
+  background: var(--bg-sunken);
+}
+
+.row-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+/* ---------- Diagnostics ---------- */
+
+.diag__head {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.diag__checks {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.diag__checks li {
+  display: grid;
+  grid-template-columns: 70px 1fr;
+  gap: 10px;
+  font-size: 0.85rem;
+  color: var(--text-dim);
+}
+
+.diag__checks code {
+  font-family: var(--mono);
+  color: var(--text-faint);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  font-size: 0.72rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.badge--ok { color: var(--ok); }
+.badge--degraded { color: var(--warn); }
+.badge--failed { color: var(--bad); }
+.badge--disabled { color: var(--idle); }
+.badge--skipped { color: var(--idle); }
+
+h4 {
+  margin: 8px 0 6px;
+  font-size: 0.8rem;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}

@@ -38,6 +38,19 @@ export function adminTokenPath(): string {
   return join(stateDir(), 'admin-token.txt');
 }
 
+/**
+ * Path of the one-time first-run token file.
+ *
+ * The browser console needs the administrator token exactly once, on the
+ * first run. It used to fetch it from an unauthenticated endpoint, which
+ * handed the root credential to any local process. This file replaces that:
+ * it lives in the state directory, is restricted to the current user, and is
+ * deleted the moment the token has been used.
+ */
+export function firstRunTokenPath(): string {
+  return join(stateDir(), 'first-run-token.txt');
+}
+
 /** Path of the marker written once the admin token has been rotated. */
 export function adminTokenRotatedPath(): string {
   return join(stateDir(), 'admin-token-rotated');

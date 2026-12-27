@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="dark light" />
     <meta name="description" content="A lightweight, local-first AI gateway workspace." />
     <title>MuktoDwar — Lightweight AI Gateway</title>
     <link rel="stylesheet" href="/ui/styles.css" />
@@ -21,14 +21,16 @@
           <span><strong>MuktoDwar</strong><small>Local AI gateway</small></span>
         </h1>
         <p class="gate__credit">Made in Bangladesh 🇧🇩 • Open Source • Developer: Hr Habib</p>
-        <div id="gate-default-token" class="token-row" hidden>
+        <div class="token-row" id="gate-first-run">
           <div class="token-row__text">
-            <strong>Default administrator token</strong>
-            <code id="gate-default-token-value" class="token-output__value"></code>
+            <strong>First run?</strong>
+            <span class="muted">
+              The gateway printed the administrator token in its console window and saved a
+              one-time copy to
+              <code>%LOCALAPPDATA%\LocalAIGateway\first-run-token.txt</code>. That file is
+              deleted the moment you sign in.
+            </span>
           </div>
-          <button type="button" class="btn" id="gate-copy-token" aria-label="Copy token">
-            <span class="sym" aria-hidden="true">⧉</span>
-          </button>
         </div>
         <label class="field">
           <span class="field__label">Administrator token</span>
@@ -81,6 +83,8 @@
         </div>
 
         <div class="topbar__actions">
+          <button type="button" class="icon-btn" id="btn-theme" title="Toggle theme" aria-label="Toggle theme" aria-pressed="false">
+            <span class="sym" aria-hidden="true">◐</span><span class="btn__label">Theme</span></button>
           <button type="button" class="icon-btn" id="btn-motion" title="Toggle reduced motion" aria-label="Toggle reduced motion" aria-pressed="false">
             <span class="sym" aria-hidden="true">◐</span><span class="btn__label">Motion</span></button>
           <button type="button" class="icon-btn" id="btn-refresh" title="Refresh" aria-label="Refresh">
@@ -118,6 +122,14 @@
         <button type="button" role="tab" class="tab" id="tab-playground" data-tab="playground" aria-label="API Playground" title="API Playground" aria-selected="false" aria-controls="panel-playground">
           <span class="sym" aria-hidden="true">▶</span>
           <span class="tab__label">Playground</span>
+        </button>
+        <button type="button" role="tab" class="tab" id="tab-analytics" data-tab="analytics" aria-label="Analytics" title="Analytics" aria-selected="false" aria-controls="panel-analytics">
+          <span class="sym" aria-hidden="true">▤</span>
+          <span class="tab__label">Analytics</span>
+        </button>
+        <button type="button" role="tab" class="tab" id="tab-diagnostics" data-tab="diagnostics" aria-label="Diagnostics" title="Diagnostics" aria-selected="false" aria-controls="panel-diagnostics">
+          <span class="sym" aria-hidden="true">✚</span>
+          <span class="tab__label">Diagnostics</span>
         </button>
         <button type="button" role="tab" class="tab" id="tab-settings" data-tab="settings" aria-label="Settings" title="Settings" aria-selected="false" aria-controls="panel-settings">
           <span class="sym" aria-hidden="true">⚙</span>
@@ -285,7 +297,12 @@
             </label>
             <label class="field">
               <span class="field__label">Gateway token</span>
-              <input id="usage-token" class="field__input" readonly placeholder="Generate a token to fill this" />
+              <input id="usage-token" class="field__input" readonly value="&lt;your-gateway-token&gt;" aria-describedby="usage-token-hint" />
+              <button type="button" class="btn" id="usage-reveal-token">Reveal</button>
+              <span class="muted" id="usage-token-hint">
+                The token is never loaded automatically. Reveal fetches it once with your admin
+                session so you can paste it into a client.
+              </span>
             </label>
             <p class="field__hint">
               Note: a new token is displayed once, immediately after it is generated. It is stored encrypted and can never be read back. Use the endpoint and model above with your gateway token as <code>Authorization: Bearer &lt;token&gt;</code>.
@@ -329,6 +346,16 @@
               <option value="">— select a previous prompt —</option>
             </select>
           </label>
+          <div class="grid">
+            <label class="field">
+              <span class="field__label">System message (optional)</span>
+              <textarea id="pg-system" class="field__input" rows="2" placeholder="You are a concise assistant."></textarea>
+            </label>
+            <label class="field">
+              <span class="field__label">Temperature</span>
+              <input id="pg-temperature" class="field__input" type="number" min="0" max="2" step="0.1" value="0.7" />
+            </label>
+          </div>
           <label class="field">
             <span class="field__label">Message</span>
             <textarea id="pg-message" class="field__input" rows="4" placeholder="Hello!"></textarea>
@@ -340,6 +367,12 @@
           </div>
           <div id="pg-output" class="token-output" style="margin-top:12px;min-height:80px;white-space:pre-wrap"></div>
           <p class="playground__served" id="pg-served" hidden></p>
+          <p class="muted" id="pg-usage" hidden></p>
+          <p class="muted">
+            Playground requests run through the gateway's own router with your admin session,
+            so no gateway token is ever placed in this page. The snippets below use a
+            placeholder until you reveal your token under Settings.
+          </p>
 
           <h3 style="margin-top:18px">Client setup snippets</h3>
           <div class="grid-2">
@@ -364,6 +397,54 @@
               <button type="button" class="btn" data-copy="pg-snippet-opencode">Copy</button>
             </div>
           </div>
+        </section>
+
+        <!-- Analytics -->
+        <section id="panel-analytics" role="tabpanel" class="panel" hidden aria-labelledby="tab-analytics">
+          <div class="panel__head">
+            <h2><span class="sym" aria-hidden="true">▤</span> Usage analytics</h2>
+            <div class="row-actions">
+              <button type="button" class="btn" id="an-refresh">Refresh</button>
+              <button type="button" class="btn" id="an-reset">Reset counters</button>
+            </div>
+          </div>
+          <p class="muted">
+            Local only. Counts, durations, provider and model identifiers, and error classes
+            are recorded. Prompt and response content is never stored.
+          </p>
+          <div id="an-summary" class="stat-grid"></div>
+          <div class="card">
+            <h3>By provider</h3>
+            <div id="an-providers" class="table-wrap"></div>
+          </div>
+          <div class="card">
+            <h3>By model</h3>
+            <div id="an-models" class="table-wrap"></div>
+          </div>
+          <div class="card">
+            <h3>Outcomes and error classes</h3>
+            <div id="an-outcomes" class="table-wrap"></div>
+          </div>
+          <div class="card">
+            <h3>Recent routing decisions</h3>
+            <div id="an-routing" class="table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- Diagnostics -->
+        <section id="panel-diagnostics" role="tabpanel" class="panel" hidden aria-labelledby="tab-diagnostics">
+          <div class="panel__head">
+            <h2><span class="sym" aria-hidden="true">✚</span> Diagnostics</h2>
+            <div class="row-actions">
+              <button type="button" class="btn btn--primary" id="dg-run">Run checks</button>
+            </div>
+          </div>
+          <p class="muted">
+            One model listing per provider with an 8 second budget. No prompt tokens are spent,
+            and no credential is ever shown.
+          </p>
+          <div id="dg-summary" class="stat-grid"></div>
+          <div id="dg-list"></div>
         </section>
 
         <!-- Settings / Security -->

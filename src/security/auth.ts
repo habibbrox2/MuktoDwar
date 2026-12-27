@@ -94,6 +94,17 @@ export class AdminSessionStore {
     if (sessionId) this.sessions.delete(sessionId);
   }
 
+  /**
+   * Revoke every live session.
+   *
+   * Called when the administrator token is rotated: the credential the
+   * sessions were issued against no longer exists, so keeping them alive
+   * would leave a revoked administrator logged in for up to twelve hours.
+   */
+  revokeAll(): void {
+    this.sessions.clear();
+  }
+
   /** Remove expired sessions. */
   prune(): void {
     const now = Date.now();

@@ -111,6 +111,28 @@ $('btn-motion')?.addEventListener('click', () => {
   toast(next ? 'Reduced motion enabled.' : 'Reduced motion disabled.', 'ok');
 });
 
+/* ------------------------------------------------------------------ *
+ * Theme
+ * ------------------------------------------------------------------ */
+
+function applyTheme() {
+  const stored = localStorage.getItem('muktodwar-theme');
+  const prefersLight = window.matchMedia('(prefers-color-scheme: light)').matches;
+  const theme = stored ?? (prefersLight ? 'light' : 'dark');
+  document.documentElement.dataset.theme = theme;
+  const btn = $('btn-theme');
+  if (btn) btn.setAttribute('aria-pressed', String(theme === 'light'));
+}
+
+applyTheme();
+
+$('btn-theme')?.addEventListener('click', () => {
+  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  localStorage.setItem('muktodwar-theme', next);
+  applyTheme();
+  toast(next === 'light' ? 'Light theme.' : 'Dark theme.', 'ok');
+});
+
 function confirmDialog(message, title = 'Confirm') {
   return new Promise((resolve) => {
     const dialog = $('confirm-dialog');
@@ -147,30 +169,8 @@ function toast(message, tone = 'info') {
  * Sign-in
  * ------------------------------------------------------------------ */
 
-async function loadDefaultToken() {
-  try {
-    const response = await fetch('/admin/default-token', { credentials: 'same-origin' });
-    if (!response.ok || response.status === 204) return;
-    const data = await response.json();
-    const container = $('gate-default-token');
-    const value = $('gate-default-token-value');
-    if (data?.token) {
-      value.textContent = data.token;
-      container.hidden = false;
-      $('gate-copy-token').addEventListener('click', async () => {
-        if (await copyToClipboard(data.token)) toast('Token copied.', 'ok');
-        else toast('Copy failed. Select the token manually.', 'bad');
-      });
-    }
-  } catch {
-    // No default token available (rotated or not created yet).
-  }
-}
-
 trapFocus($('provider-dialog'));
 trapFocus($('confirm-dialog'));
-
-loadDefaultToken();
 
 $('gate-form').addEventListener('submit', async (event) => {
   event.preventDefault();
@@ -203,6 +203,14 @@ async function lockConsole() {
   state.config = null;
   state.catalog = null;
   state.status = null;
+  // The revealed gateway token lives in memory only; drop it with the session
+  // so a second operator at the same browser has to reveal it again.
+  revealedGatewayToken = null;
+  for (const id of ['usage-token']) {
+    const input = $(id);
+    if (input) input.value = TOKEN_PLACEHOLDER;
+  }
+  updateSnippets();
   $('console').hidden = true;
   $('gate').hidden = false;
   $('token').focus();
@@ -211,6 +219,209 @@ async function lockConsole() {
 /* ------------------------------------------------------------------ *
  * Tabs
  * ------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------ *
+ * Analytics and diagnostics
+ * ------------------------------------------------------------------ */
+
+function formatNumber(value) {
+  return new Intl.NumberFormat().format(Math.round(Number(value) || 0));
+}
+
+function formatMs(value) {
+  const ms = Number(value) || 0;
+  return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`;
+}
+
+function statCard(label, value, hint = '') {
+  return el('div', { class: 'stat' }, [
+    el('span', { class: 'stat__label', text: label }),
+    el('strong', { class: 'stat__value', text: String(value) }),
+    ...(hint ? [el('span', { class: 'stat__hint', text: hint })] : []),
+  ]);
+}
+
+function emptyState(message) {
+  return el('p', { class: 'muted', text: message });
+}
+
+function seriesTable(rows, firstColumn) {
+  if (rows.length === 0) return emptyState('Nothing recorded yet.');
+  const head = el('tr', {}, [
+    el('th', { text: firstColumn }),
+    el('th', { text: 'Requests' }),
+    el('th', { text: 'OK' }),
+    el('th', { text: 'Failed' }),
+    el('th', { text: 'Avg latency' }),
+  ]);
+  const body = rows.map((row) =>
+    el('tr', {}, [
+      el('td', { text: row.label }),
+      el('td', { text: formatNumber(row.requests) }),
+      el('td', { text: formatNumber(row.successes) }),
+      el('td', { text: formatNumber(row.failures) }),
+      el('td', { text: formatMs(row.latencyCount ? row.latencySumMs / row.latencyCount : 0) }),
+    ]),
+  );
+  return el('table', { class: 'data-table' }, [el('thead', {}, [head]), el('tbody', {}, body)]);
+}
+
+function counterTable(counters, label) {
+  const entries = Object.entries(counters ?? {}).sort((a, b) => b[1] - a[1]);
+  if (entries.length === 0) return emptyState('Nothing recorded yet.');
+  return el(
+    'table',
+    { class: 'data-table' },
+    [
+      el('thead', {}, [el('tr', {}, [el('th', { text: label }), el('th', { text: 'Count' })])]),
+      el(
+        'tbody',
+        {},
+        entries.map(([key, value]) =>
+          el('tr', {}, [el('td', { text: key }), el('td', { text: formatNumber(value) })]),
+        ),
+      ),
+    ],
+  );
+}
+
+function routingTable(records) {
+  if (!records || records.length === 0) return emptyState('No routing decisions recorded yet.');
+  return el(
+    'table',
+    { class: 'data-table' },
+    [
+      el('thead', {}, [
+        el('tr', {}, [
+          el('th', { text: 'When' }),
+          el('th', { text: 'Requested' }),
+          el('th', { text: 'Served by' }),
+          el('th', { text: 'Outcome' }),
+          el('th', { text: 'Latency' }),
+          el('th', { text: 'Why' }),
+        ]),
+      ]),
+      el(
+        'tbody',
+        {},
+        records.map((record) =>
+          el('tr', {}, [
+            el('td', { text: new Date(record.at).toLocaleTimeString() }),
+            el('td', { text: record.requestedModel || '(default)' }),
+            el('td', { text: `${record.providerId}/${record.model}` }),
+            el('td', { text: record.outcome }),
+            el('td', { text: formatMs(record.latencyMs) }),
+            el('td', { class: 'muted', text: record.decision || '—' }),
+          ]),
+        ),
+      ),
+    ],
+  );
+}
+
+async function loadAnalytics() {
+  const summary = $('an-summary');
+  if (!summary) return;
+  summary.replaceChildren(el('div', { class: 'skeleton', style: 'height:64px' }));
+  try {
+    const data = await api('/admin/analytics');
+    const totals = data.totals ?? {};
+    summary.replaceChildren(
+      statCard('Requests', formatNumber(totals.requests)),
+      statCard('Success ratio', `${Math.round((totals.successRatio ?? 0) * 100)}%`),
+      statCard('Average latency', formatMs(totals.averageLatencyMs)),
+      statCard('Streamed', formatNumber(totals.streamedRequests)),
+      statCard('Auto-routed', formatNumber(totals.autoRoutedRequests)),
+      statCard('Reported tokens', formatNumber(data.tokens?.reported?.total ?? 0), 'from provider usage'),
+      statCard('Estimated tokens', formatNumber(data.tokens?.estimated?.total ?? 0), 'from character counts'),
+    );
+
+    $('an-providers')?.replaceChildren(
+      seriesTable(
+        (data.providers ?? []).map((row) => ({ ...row, label: row.providerLabel || row.providerId })),
+        'Provider',
+      ),
+    );
+    $('an-models')?.replaceChildren(
+      seriesTable((data.models ?? []).map((row) => ({ ...row, label: row.model })), 'Model'),
+    );
+    $('an-outcomes')?.replaceChildren(
+      el('div', { class: 'grid-2' }, [
+        el('div', {}, [el('h4', { text: 'Outcomes' }), counterTable(data.outcomes, 'Outcome')]),
+        el('div', {}, [el('h4', { text: 'Error classes' }), counterTable(data.errorCategories, 'Class')]),
+      ]),
+    );
+    $('an-routing')?.replaceChildren(routingTable(data.routing));
+  } catch (error) {
+    summary.replaceChildren(emptyState(`Analytics unavailable: ${error.message}`));
+  }
+}
+
+async function runDiagnostics() {
+  const summary = $('dg-summary');
+  const list = $('dg-list');
+  if (!summary || !list) return;
+  const button = $('dg-run');
+  if (button) button.disabled = true;
+  summary.replaceChildren(el('div', { class: 'skeleton', style: 'height:64px' }));
+  list.replaceChildren(emptyState('Running checks…'));
+  try {
+    const report = await api('/admin/diagnostics');
+    summary.replaceChildren(
+      statCard('Healthy', formatNumber(report.summary?.ok)),
+      statCard('Degraded', formatNumber(report.summary?.degraded)),
+      statCard('Failed', formatNumber(report.summary?.failed)),
+      statCard('Disabled', formatNumber(report.summary?.disabled)),
+      statCard('Run took', formatMs(report.durationMs)),
+    );
+    if (!report.providers || report.providers.length === 0) {
+      list.replaceChildren(emptyState('No providers configured yet.'));
+      return;
+    }
+    list.replaceChildren(
+      ...report.providers.map((provider) =>
+        el('article', { class: 'card diag' }, [
+          el('div', { class: 'diag__head' }, [
+            el('strong', { text: provider.providerLabel }),
+            el('span', { class: `badge badge--${provider.status}`, text: provider.status }),
+            el('span', { class: 'muted', text: provider.kind }),
+            provider.latencyMs === null ? null : el('span', { class: 'muted', text: formatMs(provider.latencyMs) }),
+          ].filter(Boolean)),
+          el('ul', { class: 'diag__checks' }, [
+            el('li', {}, [el('code', { text: 'url' }), el('span', { text: provider.checks?.urlPolicy?.detail ?? 'ok' })]),
+            el('li', {}, [el('code', { text: 'auth' }), el('span', { text: provider.checks?.credential?.detail ?? 'ok' })]),
+            el('li', {}, [el('code', { text: 'connect' }), el('span', { text: provider.checks?.connectivity?.detail ?? '—' })]),
+            el('li', {}, [el('code', { text: 'models' }), el('span', { text: provider.checks?.models?.detail ?? '—' })]),
+          ]),
+          provider.detail ? el('p', { class: 'muted', text: provider.detail }) : null,
+          el('p', { class: 'muted', text: [
+            provider.lastSuccessAt ? `Last success ${new Date(provider.lastSuccessAt).toLocaleString()}.` : 'No success recorded yet.',
+            provider.circuitOpen ? ' Circuit breaker open.' : '',
+            provider.cooldownRemainingMs > 0 ? ` Cooldown ${Math.ceil(provider.cooldownRemainingMs / 1000)}s.` : '',
+          ].join('') }),
+        ].filter(Boolean)),
+      ),
+    );
+  } catch (error) {
+    summary.replaceChildren(emptyState('Diagnostics failed.'));
+    list.replaceChildren(emptyState(error.message));
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+$('an-refresh')?.addEventListener('click', () => void loadAnalytics());
+$('an-reset')?.addEventListener('click', async () => {
+  if (!(await confirmDialog('Clear all local analytics counters?', 'Reset analytics'))) return;
+  try {
+    await api('/admin/analytics/reset', { method: 'POST' });
+    await loadAnalytics();
+    toast('Analytics reset.', 'ok');
+  } catch (error) {
+    toast(error.message, 'bad');
+  }
+});
+$('dg-run')?.addEventListener('click', () => void runDiagnostics());
 
 const tabs = [...document.querySelectorAll('.tab')];
 for (const tab of tabs) {
@@ -230,6 +441,12 @@ for (const tab of tabs) {
     }
     if (name === 'tokens') {
       loadUsageInfo();
+    }
+    if (name === 'analytics') {
+      loadAnalytics();
+    }
+    if (name === 'diagnostics') {
+      runDiagnostics();
     }
   });
   tab.addEventListener('keydown', (event) => {
@@ -299,13 +516,23 @@ async function refreshAll() {
 }
 
 let pgAbort = null;
-let pgGatewayToken = null;
 
-async function ensureGatewayToken() {
-  if (pgGatewayToken) return pgGatewayToken;
-  const data = await api('/admin/gateway-token');
-  pgGatewayToken = data?.token ?? null;
-  return pgGatewayToken;
+/**
+ * The gateway token is never fetched automatically.
+ *
+ * The playground runs server-side through the admin session, so it needs no
+ * token at all. The copyable client snippets use a placeholder; an explicit
+ * "Reveal" action fetches the real value once, for the operator to paste into
+ * their own client. Nothing is cached in browser storage.
+ */
+const TOKEN_PLACEHOLDER = '<your-gateway-token>';
+let revealedGatewayToken = null;
+
+async function revealGatewayToken() {
+  if (revealedGatewayToken) return revealedGatewayToken;
+  const data = await api('/admin/tokens/gateway/reveal');
+  revealedGatewayToken = data?.token ?? null;
+  return revealedGatewayToken;
 }
 
 async function checkUpdate() {
@@ -346,27 +573,33 @@ async function loadUsageInfo() {
   if (endpointInput) endpointInput.value = `${window.location.origin}/v1/chat/completions`;
   const modelSelect = $('usage-model');
   const tokenInput = $('usage-token');
+  if (tokenInput) tokenInput.value = revealedGatewayToken ?? TOKEN_PLACEHOLDER;
   try {
-    const token = await ensureGatewayToken();
-    if (tokenInput) tokenInput.value = token;
-    const res = await fetch('/v1/models', { headers: { authorization: `Bearer ${token}` } });
-    const data = await res.json();
+    // The model list comes from the admin status route, which is
+    // authenticated by the session cookie. No gateway token is involved.
+    const status = await api('/admin/status');
     if (modelSelect) {
       modelSelect.replaceChildren();
-      for (const m of data?.data ?? []) {
-        modelSelect.append(el('option', { value: m.id, text: m.id }));
-      }
-      // The curated auto model is the friendlier default than whichever id
-      // happens to sort first.
-      const preferred = [...modelSelect.options].find((option) =>
-        /\/free$|^kilo-auto/.test(option.value),
-      );
+      const ids = [...new Set(status.models.map((entry) => entry.model))].sort();
+      for (const id of ids) modelSelect.append(el('option', { value: id, text: id }));
+      const preferred = [...modelSelect.options].find((option) => /\/free$|^kilo-auto/.test(option.value));
       if (preferred) modelSelect.value = preferred.value;
     }
-  } catch (error) {
-    if (tokenInput) tokenInput.value = '';
+  } catch {
+    if (modelSelect) modelSelect.replaceChildren(el('option', { value: '', text: 'No models allowlisted yet' }));
   }
 }
+
+$('usage-reveal-token')?.addEventListener('click', async () => {
+  try {
+    const token = await revealGatewayToken();
+    const input = $('usage-token');
+    if (input) input.value = token ?? TOKEN_PLACEHOLDER;
+    updateSnippets();
+  } catch (error) {
+    toast(error.message, 'bad');
+  }
+});
 
 $('usage-copy-curl')?.addEventListener('click', async () => {
   const endpoint = $('usage-endpoint')?.value ?? '';
@@ -470,12 +703,14 @@ async function loadPlaygroundModels() {
   const select = $('pg-model');
   if (!select) return;
   try {
-    const token = await ensureGatewayToken();
-    const res = await fetch('/v1/models', { headers: { authorization: `Bearer ${token}` } });
-    const data = await res.json();
-    select.replaceChildren();
-    for (const m of data?.data ?? []) {
-      select.append(el('option', { value: m.id, text: m.id }));
+    const status = await api('/admin/status');
+    const ids = [...new Set(status.models.map((entry) => entry.model))].sort();
+    // The gateway's own alias is offered first: it always resolves to the
+    // best free model for the moment, so a demo keeps working after an
+    // allowlist change.
+    select.replaceChildren(el('option', { value: 'mukto-auto/free', text: 'mukto-auto/free' }));
+    for (const id of ids) {
+      select.append(el('option', { value: id, text: id }));
     }
     // The curated auto model is the friendlier default than whichever id
     // happens to sort first.
@@ -490,7 +725,7 @@ async function loadPlaygroundModels() {
 function updateSnippets() {
   const model = $('pg-model')?.value || 'gpt-4o-mini';
   const base = window.location.origin;
-  const token = pgGatewayToken || 'YOUR_GATEWAY_TOKEN';
+  const token = revealedGatewayToken || TOKEN_PLACEHOLDER;
   const curl = `curl ${base}/v1/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${token}" \\\n  -d '{"model":"${model}","messages":[{"role":"user","content":"Hello!"}]}'`;
   const js = `const res = await fetch('${base}/v1/chat/completions', {\n  method: 'POST',\n  headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ${token}' },\n  body: JSON.stringify({ model: '${model}', messages: [{ role: 'user', content: 'Hello!' }] }),\n});\nconst data = await res.json();\nconsole.log(data.choices[0].message.content);`;
   const php = `<?php\n$ch = curl_init('${base}/v1/chat/completions');\ncurl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json', 'Authorization: Bearer ${token}']);\ncurl_setopt($ch, CURLOPT_POSTFIELDS, json_encode(['model'=>'${model}','messages'=>[['role'=>'user','content'=>'Hello!']]]));\ncurl_setopt($ch, CURLOPT_RETURNTRANSFER, true);\n$res = curl_exec($ch);\necho $res;`;
@@ -512,16 +747,24 @@ $('pg-send')?.addEventListener('click', async () => {
   output.textContent = '';
   const served = $('pg-served');
   if (served) { served.textContent = ''; served.hidden = true; }
-  const token = await ensureGatewayToken();
   const controller = new AbortController();
   pgAbort = controller;
   $('pg-cancel').hidden = false;
   $('pg-send').disabled = true;
+  const usage = $('pg-usage');
+  if (usage) { usage.textContent = ''; usage.hidden = true; }
+  const startedAt = performance.now();
   try {
-    const res = await fetch('/v1/chat/completions', {
+    const system = $('pg-system')?.value?.trim() ?? '';
+    const temperatureRaw = Number($('pg-temperature')?.value ?? 0.7);
+    const temperature = Number.isFinite(temperatureRaw) ? Math.min(2, Math.max(0, temperatureRaw)) : 0.7;
+    // No Authorization header: the server resolves the router with the admin
+    // session, so the gateway token never enters this page.
+    const res = await fetch('/admin/playground/chat', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
-      body: JSON.stringify({ model, messages: [{ role: 'user', content: message }], stream: true }),
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, system, temperature, messages: [{ role: 'user', content: message }], stream: true }),
       signal: controller.signal,
     });
     if (!res.ok || !res.body) {
@@ -564,6 +807,11 @@ $('pg-send')?.addEventListener('click', async () => {
   } catch (error) {
     if (error.name !== 'AbortError') output.textContent += `\nError: ${error.message}`;
   } finally {
+    if (usage) {
+      const elapsed = Math.round(performance.now() - startedAt);
+      usage.textContent = `Round trip ${elapsed} ms. Token usage is reported only when the provider returns a usage block.`;
+      usage.hidden = false;
+    }
     const prompt = $('pg-message').value.trim();
     if (prompt && !pgHistory.includes(prompt)) {
       pgHistory.push(prompt);

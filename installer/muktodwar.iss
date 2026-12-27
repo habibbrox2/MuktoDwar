@@ -1,5 +1,5 @@
 #define MyAppName "MuktoDwar"
-#define MyAppVersion "1.1.4"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "MuktoDwar"
 #define MyAppExeName "muktodwar.exe"
 
