@@ -21,13 +21,14 @@ import { HealthTracker } from './providers/health.js';
 import { catalogFor } from './providers/catalog.js';
 import { PowerShellDpapiDriver, assertDpapiScriptUsable, findDpapiScript, findPowerShell } from './security/dpapi.js';
 import { SecretStore } from './security/secret-store.js';
-import { AdminSessionStore, deriveSecretId, generateToken } from './security/auth.js';
+import { AdminSessionStore, deriveSecretId, generateToken, resolveGatewayToken } from './security/auth.js';
 import { assertLoopbackBind } from './security/localhost.js';
 import { LogFileSink } from './observability/logging.js';
 import { registerSecretValue } from './security/redact.js';
 import { buildApp } from './app.js';
 import { fetchLatestRelease } from './update/releases.js';
 import { GATEWAY_VERSION } from './version.js';
+import { parseHarnessArgs, runHarnessCommand } from './harness.js';
 
 /** Create the DPAPI driver, or exit with a clear diagnostic. */
 async function createDriver(): Promise<PowerShellDpapiDriver> {
@@ -317,6 +318,23 @@ async function main(): Promise<void> {
     await showExistingAdminToken(secrets);
     await driver.close();
     process.exit(0);
+  }
+
+  // Pointing a coding harness at the gateway is an explicit, deliberate
+  // action too. It prints a setup the operator asked for, and only launches a
+  // harness when the gateway is already answering — a harness pointed at a dead
+  // port fails with a timeout that teaches the user nothing.
+  if (parseHarnessArgs(process.argv) !== null) {
+    const result = await runHarnessCommand(process.argv, {
+      origin: `http://${config.gateway.host}:${config.gateway.port}`,
+      token: await resolveGatewayToken(secrets),
+      model: 'mukto-auto/free',
+      write: (text) => {
+        console.log(text);
+      },
+    });
+    await driver.close();
+    process.exit(result.exitCode);
   }
 
   // Register the secret values so they can never be logged.

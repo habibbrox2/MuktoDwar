@@ -503,7 +503,7 @@ export function routeHeader(providerId: string, model: string, failedAttempts: n
 }
 
 /** Record a failed request. */
-function recordFailure(
+export function recordFailure(
   deps: PublicRouteDependencies,
   route: RouteClass,
   requestedModel: string | undefined,

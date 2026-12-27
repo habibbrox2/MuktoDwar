@@ -1531,3 +1531,56 @@ h4 {
   text-transform: uppercase;
   color: var(--text-faint);
 }
+
+/* ------------------------------------------------------------------ *
+ * Harnesses panel
+ *
+ * A card per harness: a heading, one copyable block, and the hint that says
+ * why the block looks the way it does. The note card is quieter than a normal
+ * card because it is context, not an action.
+ * ------------------------------------------------------------------ */
+
+.card--note {
+  border-left: 2px solid var(--accent);
+  background: var(--surface-2);
+}
+
+#panel-harnesses h3 {
+  margin: 20px 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+  text-transform: uppercase;
+}
+
+#panel-harnesses .card {
+  margin-bottom: 12px;
+}
+
+#panel-harnesses pre {
+  margin: 0 0 10px;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+#panel-harnesses .row-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-start;
+}
+
+#panel-harnesses .list li {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+  padding-left: 14px;
+  position: relative;
+}
+
+#panel-harnesses .list li::before {
+  content: "·";
+  position: absolute;
+  left: 4px;
+  color: var(--accent);
+}

@@ -123,6 +123,10 @@
           <span class="sym" aria-hidden="true">▶</span>
           <span class="tab__label">Playground</span>
         </button>
+        <button type="button" role="tab" class="tab" id="tab-harnesses" data-tab="harnesses" aria-label="Harnesses" title="Harnesses" aria-selected="false" aria-controls="panel-harnesses">
+          <span class="sym" aria-hidden="true">⌨</span>
+          <span class="tab__label">Harnesses</span>
+        </button>
         <button type="button" role="tab" class="tab" id="tab-analytics" data-tab="analytics" aria-label="Analytics" title="Analytics" aria-selected="false" aria-controls="panel-analytics">
           <span class="sym" aria-hidden="true">▤</span>
           <span class="tab__label">Analytics</span>
@@ -400,6 +404,97 @@
         </section>
 
         <!-- Analytics -->
+        <!-- Harnesses: point a coding agent at this gateway -->
+        <section id="panel-harnesses" role="tabpanel" class="panel" hidden aria-labelledby="tab-harnesses">
+          <div class="panel__head">
+            <h2><span class="sym" aria-hidden="true">⌨</span> Coding harnesses</h2>
+            <div class="row-actions">
+              <button type="button" class="btn" id="hn-reveal">Reveal token</button>
+            </div>
+          </div>
+
+          <p class="muted">
+            A <em>harness</em> is a coding agent that drives a model: Claude Code, Codex CLI,
+            OpenCode, Cline. Each card below is a complete setup. Copy one, paste it, and the
+            harness runs on the free models you have allowlisted — never on a paid one.
+          </p>
+
+          <div class="card card--note">
+            <p class="eyebrow">Two protocols, one gateway</p>
+            <p class="muted">
+              Claude Code and the Anthropic SDKs speak the <strong>Messages API</strong>
+              (<code>POST /v1/messages</code>). Everything else speaks the <strong>OpenAI API</strong>
+              (<code>POST /v1/chat/completions</code>). The gateway serves both, from the same
+              router, the same allowlist and the same keys.
+            </p>
+            <p class="muted">
+              The snippets carry the placeholder <code>&lt;your-gateway-token&gt;</code> until you
+              press <strong>Reveal token</strong>. Nothing on this page holds a credential in the
+              meantime, and the token is never put in the page source.
+            </p>
+          </div>
+
+          <h3>Claude Code</h3>
+          <div class="card">
+            <p class="eyebrow">PowerShell — current session</p>
+            <pre><code id="hn-claude-ps"></code></pre>
+            <div class="row-actions">
+              <button type="button" class="btn" data-copy="hn-claude-ps">Copy</button>
+            </div>
+            <p class="field__hint">
+              <code>ANTHROPIC_BASE_URL</code> without the <code>/v1</code> suffix: Claude Code
+              appends <code>/v1/messages</code> itself. <code>ANTHROPIC_AUTH_TOKEN</code> is sent as
+              <code>Authorization: Bearer</code>; the gateway also accepts <code>x-api-key</code>.
+              Leave <code>ANTHROPIC_MODEL</code> out to let the gateway choose for every turn.
+            </p>
+          </div>
+          <div class="card">
+            <p class="eyebrow">bash / zsh — current session</p>
+            <pre><code id="hn-claude-sh"></code></pre>
+            <div class="row-actions">
+              <button type="button" class="btn" data-copy="hn-claude-sh">Copy</button>
+            </div>
+          </div>
+          <div class="card">
+            <p class="eyebrow">What to expect</p>
+            <ul class="list">
+              <li>Model names Claude Code sends (<code>claude-sonnet-4-5-…</code>) are mapped to your default free model. It is not Claude; it is your allowlist.</li>
+              <li>Tool use round-trips: Claude Code's <code>tool_use</code> / <code>tool_result</code> blocks become OpenAI function calls and back.</li>
+              <li>Prompt caching and extended thinking are dropped. The gateway keeps no cross-request state, so there is nothing to cache.</li>
+              <li>Every turn is bounded by the router's attempt limit and by the <code>/v1</code> rate limit, so a runaway agent cannot drain a free tier in one loop.</li>
+            </ul>
+          </div>
+
+          <h3>Codex CLI</h3>
+          <div class="card">
+            <p class="eyebrow">%USERPROFILE%\.codex\config.toml</p>
+            <pre><code id="hn-codex"></code></pre>
+            <div class="row-actions">
+              <button type="button" class="btn" data-copy="hn-codex">Copy</button>
+            </div>
+            <p class="field__hint">
+              <code>wire_api = "chat"</code> is the important line: Codex then uses
+              <code>/v1/chat/completions</code>, which the gateway streams properly. The
+              <code>responses</code> wire API is not streamed by this gateway, so Codex would sit
+              waiting for a complete body.
+            </p>
+          </div>
+
+          <h3>Any OpenAI-compatible harness</h3>
+          <div class="card">
+            <p class="eyebrow">Environment</p>
+            <pre><code id="hn-openai"></code></pre>
+            <div class="row-actions">
+              <button type="button" class="btn" data-copy="hn-openai">Copy</button>
+            </div>
+            <p class="field__hint">
+              Use <code>mukto-auto/free</code> as the model so adding or removing a model never
+              breaks the client. The full client matrix is in
+              <code>docs/connect-a-client.md</code> and <code>docs/harnesses.md</code>.
+            </p>
+          </div>
+        </section>
+
         <section id="panel-analytics" role="tabpanel" class="panel" hidden aria-labelledby="tab-analytics">
           <div class="panel__head">
             <h2><span class="sym" aria-hidden="true">▤</span> Usage analytics</h2>

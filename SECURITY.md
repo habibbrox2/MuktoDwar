@@ -165,7 +165,7 @@ The driver sits behind the small `DpapiDriver` interface (`id`, `protect`, `unpr
 
 ## Authentication
 
-- **Gateway token** — required on `/v1/*`. Issued randomly on first run, stored DPAPI-encrypted, sent as `Authorization: Bearer <token>`. Compared with `timingSafeEqual`.
+- **Gateway token** — required on `/v1/*`. Issued randomly on first run, stored DPAPI-encrypted, sent as `Authorization: Bearer <token>` or `x-api-key: <token>`. Compared with `timingSafeEqual`, whichever header carried it. The second header exists because the Anthropic ecosystem (Claude Code, the Anthropic SDKs) sends `x-api-key`; accepting it adds no credential, no bypass and no second token — it is the same secret checked the same way, and the rate limiter buckets on it so one client cannot spend another's budget.
 - **Admin token** — required on `/admin/*`. Exchanged **once** for an httpOnly, `SameSite=strict` session cookie so the token itself never reaches browser storage. Sessions live 12 hours and can be revoked; **rotating the admin token revokes every live session**.
 - **No token configured → 503**, not a silent bypass.
 - State-changing admin requests additionally require a loopback `Origin`.
@@ -193,6 +193,25 @@ or a file that outlives its purpose:
 3. It is **deleted the moment a sign-in succeeds**, and pruned after 24 hours if
    it never is.
 4. It is never written to the log file. (In 1.1.x it was, in plaintext.)
+
+## Protocol translation is not a trust boundary
+
+`POST /v1/messages` translates the Anthropic Messages API onto the same router.
+The translation happens *after* authentication and rate limiting and *before*
+the router's own checks, so it can change the shape of a request but not who may
+send one, how often, or which models are eligible:
+
+- the same gateway token is required, through either header;
+- the same `/v1` rate limit applies;
+- a model name Claude Code sends is mapped to the router's default choice when
+  it is not on the allowlist — a mapping that can only select a model already
+  marked free, so it cannot widen the allowlist or reach a paid route;
+- the translated request is recorded in analytics exactly like an OpenAI one,
+  with no prompt or response content.
+
+The gateway does not impersonate Anthropic: it never sends Anthropic's service
+headers upstream, never claims to be `api.anthropic.com`, and never proxies to
+Claude. The models are the free models the operator configured.
 
 ## Console hardening
 

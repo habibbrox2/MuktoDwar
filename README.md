@@ -50,11 +50,12 @@ npm run brand:build
 - 🆓 **Free-only** — every model must be **explicitly allowlisted** and marked free by you; a provider that needs no key is called anonymously, and there is no paid fallback.
 - 🔐 **Windows DPAPI secret storage** — API keys encrypted at rest with `CurrentUser` scope, **never** plaintext, fail-closed on any error.
 - 📡 **Streaming** — SSE with backpressure, streamed straight through without buffering the upstream response.
+- 🧰 **Runs coding harnesses** — Claude Code speaks the Anthropic Messages API, which the gateway serves at `POST /v1/messages` and translates onto the free allowlist; Codex CLI, OpenCode, Cline and Continue use the OpenAI surface. The console's **Harnesses** tab generates each setup with your port and token. See [docs/harnesses.md](docs/harnesses.md).
 - 🧭 **Transparent routing** — `X-MuktoDwar-Route` on every response, and `GET /admin/routing/explain` lists every candidate with its score and every rejected one with the reason.
 - 📊 **Local analytics** — requests, outcomes, latency and routing decisions, with estimated and provider-reported tokens kept apart. No prompt or response text is retained.
 - 🩺 **Provider diagnostics** — one bounded model listing per provider: URL policy, credential, reachability, model visibility. Spends no prompt tokens.
 - 🎨 **Themeable console** — dark and light, keyboard reachable, reduced-motion aware, no remote assets.
-- 🧪 **Tested** — 267 tests: unit, integration, security, routing, streaming, configuration, analytics, transfer, redaction. Provider calls are stubbed; no test spends a real credit.
+- 🧪 **Tested** — 319 tests: unit, integration, security, routing, streaming, configuration, analytics, transfer, redaction. Provider calls are stubbed; no test spends a real credit.
 
 ---
 
@@ -169,6 +170,22 @@ as an environment variable.
 > Continue, Cline, Aider, LiteLLM, LangChain, PHP, PowerShell), how to keep
 > the token out of your code, and what every error means.
 
+### Claude Code
+
+Claude Code speaks the Anthropic Messages API. The gateway serves it at
+`POST /v1/messages` and translates it onto your free allowlist:
+
+```powershell
+$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:8787"    # no /v1 — Claude Code adds it
+$env:ANTHROPIC_AUTH_TOKEN = "<your-gateway-token>"
+claude
+```
+
+Model names Claude Code sends are mapped to your default free model, and tool
+use round-trips. Prompt caching and extended thinking are dropped. Everything
+about harnesses — Codex CLI, OpenCode, Cline, Continue — is in
+[docs/harnesses.md](docs/harnesses.md).
+
 ### OpenAI SDK (JavaScript / TypeScript)
 
 ```js
@@ -260,6 +277,8 @@ Set the provider to an **OpenAI-compatible** endpoint with base URL `http://127.
 | `POST` | `/v1/embeddings` | gateway token | embeddings |
 | `POST` | `/v1/images/generations` | gateway token | image generation |
 | `POST` | `/v1/responses` | gateway token | Responses API (non-streaming) |
+| `POST` | `/v1/messages` | gateway token or `x-api-key` | Anthropic Messages API — Claude Code |
+| `POST` | `/v1/messages/count_tokens` | gateway token or `x-api-key` | token estimate, no provider call |
 | `GET` | `/` | none | administration UI |
 | `POST` | `/admin/session` | admin token | exchange for a session cookie |
 | `GET` | `/admin/status` | admin token or session | providers, models, health, version |
@@ -294,9 +313,13 @@ npm run build         # tsc -p tsconfig.build.json  → dist/
 npm start             # node dist/index.js
 npm run lint          # tsc --noEmit, strictest settings
 npm run check:secrets # fails on a credential shape in the working tree
-npm test              # vitest run  (267 tests, 20 files)
+npm test              # vitest run  (319 tests, 22 files)
 npm run test:watch    # vitest watch
 npm run audit         # npm audit on shipped dependencies
+
+# point a coding harness at the gateway (see docs/harnesses.md)
+mukto-dwar.exe --harness claude-code
+mukto-dwar.exe --harness claude-code --launch
 npm run verify        # lint + secret scan + test + build + version check
 ```
 
@@ -304,8 +327,8 @@ npm run verify        # lint + secret scan + test + build + version check
 
 | Environment | Result |
 |---|---|
-| `windows-latest`, CI run [52084002344](https://github.com/habibbrox2/MuktoDwar/actions/runs/52084002344) | **267 passed**, 20 files — `npm run verify` plus the shipped-dependency audit |
-| Linux, Node 22 (development container) | 20 files, **258 passed**, 9 failed — all of them `dpapi.test.ts`, which needs real Windows DPAPI |
+| `windows-latest` CI, every pull request | the full suite — `npm run verify` plus the shipped-dependency audit |
+| Linux, Node 22 (development container) | 22 files, **310 passed**, 9 failed — all of them `dpapi.test.ts`, which needs real Windows DPAPI |
 
 | Suite | Covers |
 |---|---|
@@ -440,6 +463,11 @@ See [docs/providers.md](docs/providers.md) for the full verification matrix with
   stub that looks like a working answer. Streaming (`stream: true`) is supported
   for chat completions; `/v1/responses` is non-streaming.
 - **Tool calls are passed through** but not translated; provider support varies.
+- **The Anthropic surface is a translation, not an impersonation.** Claude Code
+  works through `POST /v1/messages`, but the model behind it is a free model you
+  allowlisted, prompt caching and extended thinking are dropped, and tool input
+  arrives as one complete block rather than streamed `input_json_delta`
+  fragments.
 - **Unsigned builds cannot auto-install updates.** The publisher pin is empty in
   the checked-in tree, and the release manifest reports `authenticode:
   NotSigned` rather than claiming a signature it does not have.
@@ -524,7 +552,8 @@ Full A-to-Z guide: [docs/deployment/windows-build-release.md](docs/deployment/wi
 | [`docs/architecture.md`](docs/architecture.md) | request lifecycle, security boundaries, rejected approaches |
 | [`docs/troubleshooting.md`](docs/troubleshooting.md) | symptom → cause → fix |
 | [`docs/upgrade.md`](docs/upgrade.md) | upgrading, the 1.2.0 breaking change, recovery, rollback |
-| [`docs/connect-a-client.md`](docs/connect-a-client.md) | OpenAI SDKs, Claude Code, OpenCode, IDE extensions |
+| [`docs/harnesses.md`](docs/harnesses.md) | Claude Code, Codex CLI and other harnesses, end to end |
+| [`docs/connect-a-client.md`](docs/connect-a-client.md) | OpenAI SDKs, OpenCode, IDE extensions |
 | [`docs/providers.md`](docs/providers.md) | the verified free-tier matrix and its sources |
 | [`docs/provider-development.md`](docs/provider-development.md) | adding a provider, and the bar for "free" |
 | [`docs/design/DESIGN_SYSTEM.md`](docs/design/DESIGN_SYSTEM.md) | the console's visual and accessibility contract |

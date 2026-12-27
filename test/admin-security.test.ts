@@ -260,6 +260,63 @@ describe('admin security', () => {
       expect(response.headers['x-frame-options']).toBe('DENY');
     });
 
+    it('keeps the console free of inline script, inline handlers and remote assets', async () => {
+      const ctx = await buildApp();
+      const response = await ctx.app.app.inject({ method: 'GET', url: '/' });
+      const html = response.body;
+
+      // The CSP allows no inline script, so the page must not contain one.
+      expect(html).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/i);
+      expect(html).not.toMatch(/\son[a-z]+\s*=/i);
+      // No third-party origin is loaded: fonts, icons and scripts are all
+      // first-party. A `https://…` placeholder inside an input is not a load,
+      // so the assertion is about loadable attributes.
+      expect(html).not.toMatch(/(?:src|href)\s*=\s*["']https?:/i);
+      expect(html).not.toMatch(/@import\s+url\(\s*["']?https?:/i);
+      // Three placeholders, never a credential.
+      expect(html).not.toContain(GATEWAY_TOKEN);
+    });
+
+    it('serves the harness panel that sets up Claude Code and Codex', async () => {
+      const ctx = await buildApp();
+      const response = await ctx.app.app.inject({ method: 'GET', url: '/' });
+      const html = response.body;
+
+      // A panel is part of the HTML contract: id, heading, and the anchors the
+      // console's renderer fills in.
+      expect(html).toContain('id="panel-harnesses"');
+      expect(html).toContain('aria-labelledby="tab-harnesses"');
+      for (const id of ['hn-claude-ps', 'hn-claude-sh', 'hn-codex', 'hn-openai']) {
+        expect(html, `${id} must exist as a copy target`).toContain(`id="${id}"`);
+        expect(html).toContain(`data-copy="${id}"`);
+      }
+      // The snippets are generated, so no placeholder text is baked in as if it
+      // were a real credential.
+      expect(html).toContain('&lt;your-gateway-token&gt;');
+    });
+
+    it('accepts the Anthropic header for /v1 but not a wrong value', async () => {
+      const ctx = await buildApp();
+      const good = await ctx.app.app.inject({
+        method: 'POST',
+        url: '/v1/messages',
+        headers: { 'x-api-key': GATEWAY_TOKEN },
+        payload: { model: 'claude-x', messages: [{ role: 'user', content: 'hi' }] },
+      });
+      // No provider is configured, so routing fails — but authentication passed,
+      // which is what this test is about.
+      expect(good.statusCode).not.toBe(401);
+
+      const bad = await ctx.app.app.inject({
+        method: 'POST',
+        url: '/v1/messages',
+        headers: { 'x-api-key': `${GATEWAY_TOKEN}-wrong` },
+        payload: { model: 'claude-x', messages: [{ role: 'user', content: 'hi' }] },
+      });
+      expect(bad.statusCode).toBe(401);
+      expect(bad.json()).toMatchObject({ type: 'error', error: { type: 'authentication_error' } });
+    });
+
     it('rejects a non-loopback Host header before routing runs', async () => {
       const ctx = await buildApp();
       const response = await ctx.app.app.inject({
