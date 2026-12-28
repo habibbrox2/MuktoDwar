@@ -335,6 +335,25 @@ async function loadAnalytics() {
       statCard('Auto-routed', formatNumber(totals.autoRoutedRequests)),
       statCard('Reported tokens', formatNumber(data.tokens?.reported?.total ?? 0), 'from provider usage'),
       statCard('Estimated tokens', formatNumber(data.tokens?.estimated?.total ?? 0), 'from character counts'),
+      statCard(
+        'Measured turns',
+        `${formatNumber(data.tokens?.reportedRequests ?? 0)} / ${formatNumber(
+          (data.tokens?.reportedRequests ?? 0) + (data.tokens?.estimatedRequests ?? 0),
+        )}`,
+        `${formatNumber(data.tokens?.estimatedRequests ?? 0)} had to be estimated`,
+      ),
+      statCard(
+        'Cached prompt tokens',
+        formatNumber(data.tokens?.cached?.read ?? 0),
+        (data.tokens?.cached?.write ?? 0) > 0
+          ? `${formatNumber(data.tokens.cached.write)} written to cache`
+          : 'provider-reported cache reads',
+      ),
+      statCard(
+        'Dropped cache markers',
+        formatNumber(data.tokens?.droppedCacheMarkers ?? 0),
+        'breakpoints the serving provider cannot honour',
+      ),
     );
 
     $('an-providers')?.replaceChildren(

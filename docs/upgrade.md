@@ -14,6 +14,25 @@ Everything the gateway knows lives outside the install directory, under
 Installing, upgrading and uninstalling never touch these files. An upgrade
 replaces the program, not your configuration.
 
+## Upgrading from 1.3.0 to 1.4.0
+
+Nothing manual. Install over the existing build and sign in as before;
+configuration, keys and the free allowlist are untouched.
+
+Two things behave differently, and neither needs action:
+
+- **Analytics gained fields.** `tokens.cached`, `tokens.reportedRequests`,
+  `tokens.estimatedRequests` and `tokens.droppedCacheMarkers` are new. Existing
+  counters start from zero — analytics are in-memory and always have been.
+- **`/v1/messages` now reports what happened to cache breakpoints.** A Claude
+  Code session served by anything other than OpenRouter will show
+  `x-muktodwar-cache-control: dropped`, and the drop count will climb. That is
+  the provider's limitation being made visible, not a regression: 1.3.0 dropped
+  the markers silently.
+
+Requests without cache markers serialize to exactly the same upstream bytes as
+before, so nothing about an existing session's upstream behaviour changes.
+
 ## Upgrading from 1.1.x to 1.2.0
 
 1. **Quit the gateway** (close the console window, or stop the process). The

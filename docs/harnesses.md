@@ -222,7 +222,10 @@ A harness that validates model ids against a list will accept any id from
 An agent makes 5–50 calls per task. Two panels exist for exactly this:
 
 - **Analytics** — requests, token totals (estimated and provider-reported, kept
-  apart), and the last 50 routing decisions with their outcome.
+  apart), cached prompt tokens where a provider reports them, dropped cache
+  markers, and the last 50 routing decisions with their outcome. A Claude Code
+  session on a provider without prompt caching shows the markers being dropped;
+  that count is the honest cost explanation, not a gateway fault.
 - **Diagnostics** — one bounded model listing per provider, so you can see which
   providers are still reachable without spending a prompt token.
 

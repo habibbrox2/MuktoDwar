@@ -15,6 +15,7 @@ import { z } from 'zod';
 import { GATEWAY_AUTO_MODEL, Router, RoutingError } from '../providers/router.js';
 import { ProviderError } from '../providers/types.js';
 import type { ChatCompletionRequest } from '../providers/types.js';
+import { countCacheMarkers, noteCacheMarkers } from './cache-accounting.js';
 import { SecretStore } from '../security/secret-store.js';
 import { assertGatewayToken } from '../security/auth.js';
 import type { GatewayConfig } from '../config/schema.js';
@@ -56,6 +57,9 @@ const chatRequestSchema = z.object({
   tool_choice: z.unknown().optional(),
   response_format: z.record(z.string(), z.unknown()).optional(),
   user: z.string().max(200).optional(),
+  // A client may ask for the final usage chunk explicitly. The gateway also
+  // sets it for providers whose documentation says the field is understood.
+  stream_options: z.object({ include_usage: z.boolean().optional() }).optional(),
 });
 
 /** Schema for an embedding request. */
@@ -122,14 +126,47 @@ function classifyError(error: unknown): { outcome: OutcomeClass; category: strin
   return { outcome: 'internal_error', category: name.slice(0, 40) };
 }
 
-/** Extract the provider-reported usage block, when the provider sent one. */
-function reportedUsage(body: unknown): { prompt?: number; completion?: number } {
-  if (!body || typeof body !== 'object') return {};
-  const usage = (body as { usage?: { prompt_tokens?: unknown; completion_tokens?: unknown } }).usage;
-  if (!usage || typeof usage !== 'object') return {};
+/**
+ * Extract the provider-reported usage block, when the provider sent one.
+ *
+ * `prompt_tokens_details.cached_tokens` is the provider's own prompt-cache
+ * read count (OpenRouter and Gemini's OpenAI-compatible endpoint both report
+ * it). Without reading it, a turn that was billed at the cache rate looks
+ * exactly like one that was not, and the operator has no way to tell whether
+ * caching is working.
+ */
+export function reportedUsage(body: unknown): {
+  prompt?: number | undefined;
+  completion?: number | undefined;
+  cached?: number | undefined;
+  cacheWrite?: number | undefined;
+  reported: boolean;
+} {
+  if (!body || typeof body !== 'object') return { reported: false };
+  const usage = (
+    body as {
+      usage?: {
+        prompt_tokens?: unknown;
+        completion_tokens?: unknown;
+        prompt_tokens_details?: { cached_tokens?: unknown; cache_write_tokens?: unknown };
+      };
+    }
+  ).usage;
+  if (!usage || typeof usage !== 'object') return { reported: false };
+  const number = (value: unknown): number | undefined =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
+  const prompt = number(usage.prompt_tokens);
+  const completion = number(usage.completion_tokens);
+  const cached = number(usage.prompt_tokens_details?.cached_tokens);
+  const cacheWrite = number(usage.prompt_tokens_details?.cache_write_tokens);
   return {
-    ...(typeof usage.prompt_tokens === 'number' ? { prompt: usage.prompt_tokens } : {}),
-    ...(typeof usage.completion_tokens === 'number' ? { completion: usage.completion_tokens } : {}),
+    ...(prompt === undefined ? {} : { prompt }),
+    ...(completion === undefined ? {} : { completion }),
+    ...(cached === undefined ? {} : { cached }),
+    ...(cacheWrite === undefined ? {} : { cacheWrite }),
+    // A block that carries no token count is not a measurement; counting it as
+    // one would inflate `reportedRequests` and hide the estimation.
+    reported: prompt !== undefined || completion !== undefined,
   };
 }
 
@@ -314,15 +351,18 @@ export async function registerPublicRoutes(
     const timeoutMs = streaming ? config.gateway.streamTimeoutMs : config.gateway.requestTimeoutMs;
     const startedAt = Date.now();
     const promptTokens = estimatePromptTokens(body.messages);
+    const cacheMarkers = countCacheMarkers(body.messages);
 
     try {
       if (streaming) {
         const { result, candidate, trace } = await router.stream(body, { signal: requestSignal, timeoutMs });
         reply.header('x-muktodwar-route', routeHeader(candidate.provider.id, candidate.model.id, trace.attempts.length));
+        noteCacheMarkers(deps, candidate.provider.kind, cacheMarkers, reply);
         const outcome = await streamSse(reply, result, {
           signal: requestSignal,
           idleTimeoutMs: config.gateway.streamIdleTimeoutMs,
         });
+        const streamed = outcome.usage;
         deps.metrics.record({
           route: 'chat',
           requestedModel: body.model ?? '',
@@ -335,7 +375,15 @@ export async function registerPublicRoutes(
           latencyMs: Date.now() - startedAt,
           attempts: trace.attempts.length + 1,
           decision: trace.decision,
-          estimatedPromptTokens: promptTokens,
+          // A provider that measured the turn is believed; the estimate is only
+          // used when it did not.
+          usageReported: streamed !== undefined,
+          ...(streamed?.prompt === undefined ? { estimatedPromptTokens: promptTokens } : { reportedPromptTokens: streamed.prompt }),
+          // A stream without a usage block gives no reliable completion count —
+          // SSE framing bytes are not text — so nothing is invented here.
+          ...(streamed?.completion === undefined ? {} : { reportedCompletionTokens: streamed.completion }),
+          ...(streamed?.cached === undefined ? {} : { reportedCachedPromptTokens: streamed.cached }),
+          ...(streamed?.cacheWrite === undefined ? {} : { reportedCacheWriteTokens: streamed.cacheWrite }),
           autoRouted: trace.auto,
           ...(outcome.failed ? { errorCategory: 'stream_interrupted' } : {}),
         });
@@ -347,6 +395,7 @@ export async function registerPublicRoutes(
       // Rewrite the model id to the one actually served, so clients see the
       // upstream model rather than an alias.
       const payload = { ...result.body, model: candidate.model.id };
+      noteCacheMarkers(deps, candidate.provider.kind, cacheMarkers, reply);
       const usage = reportedUsage(result.body);
       deps.metrics.record({
         route: 'chat',
@@ -360,10 +409,15 @@ export async function registerPublicRoutes(
         latencyMs: Date.now() - startedAt,
         attempts: trace.attempts.length + 1,
         decision: trace.decision,
-        estimatedPromptTokens: promptTokens,
-        estimatedCompletionTokens: estimateCompletionTokens(completionText(result.body)),
-        ...(usage.prompt === undefined ? {} : { reportedPromptTokens: usage.prompt }),
-        ...(usage.completion === undefined ? {} : { reportedCompletionTokens: usage.completion }),
+        usageReported: usage.reported,
+        ...(usage.prompt === undefined
+          ? { estimatedPromptTokens: promptTokens }
+          : { reportedPromptTokens: usage.prompt }),
+        ...(usage.completion === undefined
+          ? { estimatedCompletionTokens: estimateCompletionTokens(completionText(result.body)) }
+          : { reportedCompletionTokens: usage.completion }),
+        ...(usage.cached === undefined ? {} : { reportedCachedPromptTokens: usage.cached }),
+        ...(usage.cacheWrite === undefined ? {} : { reportedCacheWriteTokens: usage.cacheWrite }),
         autoRouted: trace.auto,
       });
       reply.header('x-muktodwar-route', routeHeader(candidate.provider.id, candidate.model.id, trace.attempts.length));

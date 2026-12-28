@@ -518,6 +518,53 @@ describe('POST /v1/messages', () => {
     expect(text).toContain('"stop_reason":"tool_use"');
   });
 
+  it('strips cache breakpoints a provider cannot honour, and admits it in a header', async () => {
+    const ctx = await createTestContext();
+    await ctx.configStore.update({
+      version: 1,
+      routing: { defaultModel: 'model-a' },
+      providers: [provider({ id: 'p1' })],
+    });
+    await ctx.secrets.set('p1-secret', 'provider-key', 'key-for-p1');
+    await ctx.secrets.set('gw-token', 'gateway-token', GATEWAY_TOKEN);
+    await ctx.secrets.set('admin-token', 'admin-token', 'analytics-admin-token');
+
+    const sent: string[] = [];
+    vi.stubGlobal('fetch', async (_url: string | URL, init?: RequestInit) => {
+      sent.push(String(init?.body ?? ''));
+      return new Response(completion('ok'));
+    });
+
+    const response = await ctx.app.app.inject({
+      method: 'POST',
+      url: '/v1/messages',
+      headers: { authorization: `Bearer ${GATEWAY_TOKEN}` },
+      payload: {
+        model: 'claude-x',
+        max_tokens: 64,
+        system: [{ type: 'text', text: 'project rules', cache_control: { type: 'ephemeral' } }],
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['x-muktodwar-cache-control']).toBe('dropped');
+
+    const body = JSON.parse(sent[0] ?? '{}') as { messages: Array<{ role: string; content: unknown }> };
+    expect(JSON.stringify(body)).not.toContain('cache_control');
+    // The marker-only block collapses back to a plain string, which is the
+    // exact shape that was sent before cache markers were translated at all.
+    expect(body.messages[0]).toEqual({ role: 'system', content: 'project rules' });
+
+    const analytics = await ctx.app.app.inject({
+      method: 'GET',
+      url: '/admin/analytics',
+      headers: { authorization: 'Bearer analytics-admin-token' },
+    });
+    const tokens = (analytics.json() as { tokens: { droppedCacheMarkers: number } }).tokens;
+    expect(tokens.droppedCacheMarkers).toBe(1);
+  });
+
   it('reports an upstream failure as an Anthropic error, not a broken stream', async () => {
     const { ctx } = await setup('boom', { status: 500 });
     const response = await ctx.app.app.inject({

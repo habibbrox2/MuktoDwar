@@ -23,6 +23,7 @@
 
 import type { FastifyReply } from 'fastify';
 import type { ProviderStreamResult } from '../providers/types.js';
+import { pendingHeaders } from './sse.js';
 import { messageId, parseToolArguments, stopReasonFor } from './anthropic.js';
 
 /** Options for {@link streamAnthropic}. */
@@ -41,6 +42,19 @@ export interface AnthropicStreamOutcome {
   readonly aborted: boolean;
   readonly textBytes: number;
   readonly toolCalls: number;
+  /**
+   * The usage the provider reported on the final chunk, when it reported one.
+   *
+   * Only providers that were asked for `stream_options.include_usage` (or that
+   * emit it unprompted) send this; when it is absent the caller falls back to
+   * its own estimate and says so in analytics.
+   */
+  readonly usage?: {
+    readonly prompt?: number;
+    readonly completion?: number;
+    readonly cached?: number;
+    readonly cacheWrite?: number;
+  };
 }
 
 /** Write one Anthropic event frame. */
@@ -71,7 +85,12 @@ interface UpstreamDelta {
   content?: string;
   finishReason?: string;
   toolCalls?: Array<{ index: number; id?: string; name?: string; arguments?: string }>;
-  usage?: { completion_tokens?: number };
+  usage?: {
+    completion_tokens?: number;
+    prompt_tokens?: number;
+    cached?: number;
+    cacheWrite?: number;
+  };
 }
 
 /** Parse one `data:` payload into the parts the writer needs. */
@@ -95,7 +114,11 @@ export function parseOpenAiChunk(payload: string): UpstreamDelta | null {
       };
       finish_reason?: unknown;
     }>;
-    usage?: { completion_tokens?: unknown };
+    usage?: {
+      completion_tokens?: unknown;
+      prompt_tokens?: unknown;
+      prompt_tokens_details?: { cached_tokens?: unknown; cache_write_tokens?: unknown };
+    };
   };
 
   const choice = body.choices?.[0];
@@ -105,8 +128,19 @@ export function parseOpenAiChunk(payload: string): UpstreamDelta | null {
     delta.content = choice.delta.content;
   }
   if (typeof choice?.finish_reason === 'string') delta.finishReason = choice.finish_reason;
-  if (typeof body.usage?.completion_tokens === 'number') {
-    delta.usage = { completion_tokens: body.usage.completion_tokens };
+  if (body.usage && typeof body.usage === 'object') {
+    const positive = (value: unknown): number | undefined =>
+      typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
+    const usage: NonNullable<UpstreamDelta['usage']> = {};
+    const completion = positive(body.usage.completion_tokens);
+    const prompt = positive(body.usage.prompt_tokens);
+    const cached = positive(body.usage.prompt_tokens_details?.cached_tokens);
+    const cacheWrite = positive(body.usage.prompt_tokens_details?.cache_write_tokens);
+    if (completion !== undefined) usage.completion_tokens = completion;
+    if (prompt !== undefined) usage.prompt_tokens = prompt;
+    if (cached !== undefined) usage.cached = cached;
+    if (cacheWrite !== undefined) usage.cacheWrite = cacheWrite;
+    if (Object.keys(usage).length > 0) delta.usage = usage;
   }
 
   const calls = choice?.delta?.tool_calls;
@@ -133,8 +167,10 @@ export async function streamAnthropic(
   source: ProviderStreamResult,
   options: AnthropicStreamOptions,
 ): Promise<AnthropicStreamOutcome> {
+  const inherited = pendingHeaders(reply);
   reply.hijack();
   reply.raw.writeHead(200, {
+    ...inherited,
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache, no-transform',
     connection: 'keep-alive',
@@ -195,6 +231,19 @@ export async function streamAnthropic(
   const decoder = new TextDecoder();
   let pending = '';
   let sawDone = false;
+  let reportedPrompt: number | undefined;
+  let reportedCached: number | undefined;
+  let reportedCacheWrite: number | undefined;
+  // The usage block to hand back to the caller, or undefined when the provider
+  // reported nothing at all (in which case the caller's estimate stands).
+  const reportedUsage = (): AnthropicStreamOutcome['usage'] => {
+    const usage: { prompt?: number; completion?: number; cached?: number; cacheWrite?: number } = {};
+    if (reportedPrompt !== undefined) usage.prompt = reportedPrompt;
+    if (reportedCompletion !== undefined) usage.completion = reportedCompletion;
+    if (reportedCached !== undefined) usage.cached = reportedCached;
+    if (reportedCacheWrite !== undefined) usage.cacheWrite = reportedCacheWrite;
+    return Object.keys(usage).length === 0 ? undefined : usage;
+  };
 
   const onClientGone = (): void => {
     aborted = true;
@@ -230,6 +279,9 @@ export async function streamAnthropic(
         if (delta === null) continue;
         if (delta.finishReason !== undefined) finishReason = delta.finishReason;
         if (delta.usage?.completion_tokens !== undefined) reportedCompletion = delta.usage.completion_tokens;
+        if (delta.usage?.prompt_tokens !== undefined) reportedPrompt = delta.usage.prompt_tokens;
+        if (delta.usage?.cached !== undefined) reportedCached = delta.usage.cached;
+        if (delta.usage?.cacheWrite !== undefined) reportedCacheWrite = delta.usage.cacheWrite;
 
         if (delta.content !== undefined) {
           await openTextBlock();
@@ -256,7 +308,8 @@ export async function streamAnthropic(
 
     if (aborted) {
       // The client is gone; nothing more will be read.
-      return { failed, aborted, textBytes, toolCalls: toolCalls.size };
+      const usage = reportedUsage();
+      return { failed, aborted, textBytes, toolCalls: toolCalls.size, ...(usage === undefined ? {} : { usage }) };
     }
 
     await closeTextBlock();
@@ -292,7 +345,12 @@ export async function streamAnthropic(
       frame('message_delta', {
         type: 'message_delta',
         delta: { stop_reason: stopReasonFor(finishReason, toolCalls.size > 0), stop_sequence: null },
-        usage: { output_tokens: reportedCompletion ?? Math.ceil(textBytes / 4) },
+        usage: {
+          output_tokens: reportedCompletion ?? Math.ceil(textBytes / 4),
+          ...(reportedPrompt === undefined ? {} : { input_tokens: reportedPrompt }),
+          ...(reportedCached === undefined ? {} : { cache_read_input_tokens: reportedCached }),
+          ...(reportedCacheWrite === undefined ? {} : { cache_creation_input_tokens: reportedCacheWrite }),
+        },
       }),
     );
     await write(frame('message_stop', { type: 'message_stop' }));
@@ -316,5 +374,6 @@ export async function streamAnthropic(
     source.dispose();
   }
 
-  return { failed, aborted, textBytes, toolCalls: toolCalls.size };
+  const usage = reportedUsage();
+  return { failed, aborted, textBytes, toolCalls: toolCalls.size, ...(usage === undefined ? {} : { usage }) };
 }

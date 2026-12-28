@@ -51,6 +51,18 @@ export interface RequestMeasurement {
   /** Tokens the provider itself reported in `usage`. */
   readonly reportedPromptTokens?: number | undefined;
   readonly reportedCompletionTokens?: number | undefined;
+  /** Prompt tokens the provider served from its own prompt cache. */
+  readonly reportedCachedPromptTokens?: number | undefined;
+  /** Prompt tokens the provider wrote into its prompt cache. */
+  readonly reportedCacheWriteTokens?: number | undefined;
+  /**
+   * True when the provider sent a `usage` block.
+   *
+   * This is separate from the token fields because a provider can report usage
+   * with zero tokens; the question "was this measured or estimated" has to be
+   * answerable on its own.
+   */
+  readonly usageReported?: boolean | undefined;
   /** Why the winning candidate was chosen, in one short sentence. */
   readonly decision?: string | undefined;
   /** True when the request was served by the gateway's auto model. */
@@ -104,6 +116,21 @@ export interface AnalyticsSnapshot {
   readonly tokens: {
     readonly reported: { readonly prompt: number; readonly completion: number; readonly total: number };
     readonly estimated: { readonly prompt: number; readonly completion: number; readonly total: number };
+    /**
+     * Prompt-cache traffic, as the provider reported it.
+     *
+     * `read` is the saving: those tokens were billed at the provider's cache
+     * rate instead of the full prompt rate. `write` is what the provider
+     * charged to store the prefix. Both are zero when no provider in use
+     * implements prompt caching.
+     */
+    readonly cached: { readonly read: number; readonly write: number };
+    /** Successful requests whose tokens were measured, not estimated. */
+    readonly reportedRequests: number;
+    /** Successful requests whose tokens had to be estimated. */
+    readonly estimatedRequests: number;
+    /** Prompt-cache markers the gateway had to drop for this provider. */
+    readonly droppedCacheMarkers: number;
     readonly note: string;
   };
   readonly outcomes: Record<string, number>;
@@ -168,6 +195,11 @@ export class MetricsRecorder {
   private estimatedCompletion = 0;
   private reportedPrompt = 0;
   private reportedCompletion = 0;
+  private reportedCached = 0;
+  private reportedCacheWrite = 0;
+  private usageReported = 0;
+  private usageUnreported = 0;
+  private droppedCacheMarkers = 0;
   private readonly outcomes = new Map<string, number>();
   private readonly errors = new Map<string, number>();
   private readonly routes = new Map<string, number>();
@@ -193,6 +225,14 @@ export class MetricsRecorder {
     this.estimatedCompletion += measurement.estimatedCompletionTokens ?? 0;
     this.reportedPrompt += measurement.reportedPromptTokens ?? 0;
     this.reportedCompletion += measurement.reportedCompletionTokens ?? 0;
+    this.reportedCached += measurement.reportedCachedPromptTokens ?? 0;
+    this.reportedCacheWrite += measurement.reportedCacheWriteTokens ?? 0;
+    // Only a completed turn has a token answer worth classifying: a failed or
+    // cancelled request never produced the usage block it would have produced.
+    if (measurement.outcome === 'success') {
+      if (measurement.usageReported === true) this.usageReported += 1;
+      else this.usageUnreported += 1;
+    }
 
     const providerId = measurement.providerId;
     if (providerId) {
@@ -284,6 +324,20 @@ export class MetricsRecorder {
     return this.requests === 0;
   }
 
+  /**
+   * Note that a request carried prompt-cache markers the serving provider
+   * cannot honour.
+   *
+   * The count is what makes the loss visible: an operator who sets breakpoints
+   * for Claude Code and sees `droppedCacheMarkers` climbing knows the provider
+   * route is the reason caching is not saving anything, rather than suspecting
+   * the gateway of ignoring them.
+   */
+  recordDroppedCacheMarkers(count: number): void {
+    if (count <= 0) return;
+    this.droppedCacheMarkers += Math.min(count, 1000);
+  }
+
   /** Total requests recorded. */
   get requestCount(): number {
     return this.requests;
@@ -307,6 +361,10 @@ export class MetricsRecorder {
         autoRoutedRequests: this.autoRouted,
       },
       tokens: {
+        cached: { read: this.reportedCached, write: this.reportedCacheWrite },
+        reportedRequests: this.usageReported,
+        estimatedRequests: this.usageUnreported,
+        droppedCacheMarkers: this.droppedCacheMarkers,
         reported: {
           prompt: this.reportedPrompt,
           completion: this.reportedCompletion,
@@ -318,7 +376,7 @@ export class MetricsRecorder {
           total: this.estimatedPrompt + this.estimatedCompletion,
         },
         note:
-          'Reported totals come from the provider usage block. Estimated totals are derived from character counts and are not additive with them.',
+          'Reported totals come from the provider usage block. Estimated totals are derived from character counts and are not additive with them. Cached counts are prompt tokens the provider served from its own cache.',
       },
       outcomes: Object.fromEntries(this.outcomes),
       errorCategories: Object.fromEntries(this.errors),
@@ -342,6 +400,11 @@ export class MetricsRecorder {
     this.estimatedCompletion = 0;
     this.reportedPrompt = 0;
     this.reportedCompletion = 0;
+    this.reportedCached = 0;
+    this.reportedCacheWrite = 0;
+    this.usageReported = 0;
+    this.usageUnreported = 0;
+    this.droppedCacheMarkers = 0;
     this.outcomes.clear();
     this.errors.clear();
     this.routes.clear();

@@ -6,6 +6,58 @@ All notable changes to MuktoDwar are recorded here. The format follows
 
 Upgrade notes live in [`docs/upgrade.md`](docs/upgrade.md).
 
+## [1.4.0] — 2026-12-27
+
+Token accounting that distinguishes measured from guessed, and prompt-cache
+markers that reach the one provider able to honour them.
+
+### Added
+
+- **Cache-aware token accounting.** `prompt_tokens_details.cached_tokens` and
+  `cache_write_tokens` are read wherever a provider reports them, on both the
+  OpenAI and Anthropic surfaces, and surfaced in `/admin/analytics` as
+  `tokens.cached.read` / `.write`. An Anthropic client now also sees
+  `cache_read_input_tokens` / `cache_creation_input_tokens` in `usage`.
+- **Measured versus estimated turns are counted separately.**
+  `tokens.reportedRequests` and `tokens.estimatedRequests` say how many turns had
+  provider-measured tokens and how many had to be estimated from character
+  counts. Estimated tokens are never added to reported ones.
+- **`stream_options: {include_usage: true}`** is accepted from clients and sent
+  automatically to providers documented to support it (Requesty), so a streamed
+  turn can be accounted from real usage rather than an estimate.
+- **`cache_control` passthrough on `/v1/messages`.** Prompt-cache breakpoints
+  from Claude Code are preserved and forwarded to the provider documented to
+  honour them inside an OpenAI-shaped body (OpenRouter). Every other provider
+  receives a request that is byte-identical to one that never carried markers.
+  The response says which happened: `x-muktodwar-cache-control: forwarded` or
+  `dropped`. Requires no configuration.
+- **`tokens.droppedCacheMarkers`** in analytics: the count of breakpoints the
+  serving provider could not honour, which is the honest explanation for a
+  cached-looking session that still costs full price.
+- Analytics cards for measured turns, cached prompt tokens and dropped cache
+  markers, with a note on the panel saying that the gateway cannot create cache
+  hits a provider does not offer.
+- `docs/providers.md` now carries a per-provider prompt-caching table.
+
+### Changed
+
+- **Upstream request bodies are byte-stable.** A request that carries no cache
+  markers serializes to exactly the bytes it did in 1.3.0, and a marker-bearing
+  request is collapsed back to that same shape before it leaves. A prompt cache
+  is keyed on the exact prefix, so an accidental reshape would have made every
+  request a cold read. A golden-string regression test now fails if that shape
+  changes.
+- Parameter policy gained `supportsStreamUsage` and `supportsCacheControl`. Both
+  default to **off**; sending either field to a provider that does not know it
+  can reject the whole request, so support is opt-in per provider rather than
+  assumed.
+
+### Not changed
+
+- The gateway still cannot add prompt caching a provider does not implement, and
+  still cannot forward Anthropic `thinking` blocks upstream — those blocks are
+  signed, so dropping them and saying so remains the correct behaviour.
+
 ## [1.3.0] — 2026-12-27
 
 Coding harnesses, and the protocol one of them actually speaks.

@@ -508,6 +508,14 @@
             are recorded. Prompt and response content is never stored.
           </p>
           <div id="an-summary" class="stat-grid"></div>
+          <p class="muted">
+            Token counts are split by provenance: <strong>reported</strong> counts come from the
+            provider's own <code>usage</code> block, <strong>estimated</strong> counts are derived
+            from character lengths and are not exact. Prompt-cache figures appear only when a
+            provider reports them; the gateway cannot create cache hits a provider does not offer.
+            A rising <em>dropped cache markers</em> count means the client sent cache breakpoints
+            the serving provider does not support.
+          </p>
           <div class="card">
             <h3>By provider</h3>
             <div id="an-providers" class="table-wrap"></div>

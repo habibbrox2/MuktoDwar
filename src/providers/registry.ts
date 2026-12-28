@@ -37,6 +37,22 @@ export interface ParameterPolicy {
   readonly supportsMultipleChoices: boolean;
   /** Whether presence/frequency penalties may be forwarded. */
   readonly supportsPenalties: boolean;
+  /**
+   * Whether `stream_options: {include_usage: true}` may be sent.
+   *
+   * Only true where the behaviour is documented. Sending the field to a
+   * provider that does not know it can fail the whole request, which is a
+   * worse outcome than an estimated token count.
+   */
+  readonly supportsStreamUsage: boolean;
+  /**
+   * Whether Anthropic-style `cache_control` markers may be forwarded.
+   *
+   * True only for providers whose own documentation says they honour the
+   * marker inside an OpenAI-shaped request. Everywhere else the marker is
+   * dropped — and counted, so the loss is visible rather than silent.
+   */
+  readonly supportsCacheControl: boolean;
 }
 
 /** Everything the transport layer needs to talk to a provider. */
@@ -60,12 +76,33 @@ export interface ProviderDescriptor {
 
 const CONNECT_TIMEOUT_MS = 30_000;
 
+/**
+ * The default policy.
+ *
+ * `supportsStreamUsage` and `supportsCacheControl` default to false on purpose:
+ * both add a field to the upstream request, and a provider that does not know
+ * the field may reject the request outright. A provider opts in only when its
+ * documentation says the field is understood.
+ */
+const DEFAULT_PARAMETERS: ParameterPolicy = Object.freeze({
+  supportsMultipleChoices: true,
+  supportsPenalties: true,
+  supportsStreamUsage: false,
+  supportsCacheControl: false,
+});
+
 /** Providers whose parameter handling differs from the OpenAI default. */
 const PARAMETER_EXCEPTIONS: Partial<Record<ProviderKind, Partial<ParameterPolicy>>> = {
   // Groq rejects `n > 1` on several models.
   groq: { supportsMultipleChoices: false },
   // SambaNova ignores presence/frequency penalties.
   sambanova: { supportsPenalties: false },
+  // The catalogue records that Requesty returns usage only when the final
+  // stream chunk is requested (see providers.md).
+  requesty: { supportsStreamUsage: true },
+  // OpenRouter documents per-message `cache_control` for providers that
+  // require it (Anthropic, Alibaba) and reports cache reads in `usage`.
+  openrouter: { supportsCacheControl: true },
 };
 
 /** Providers that need an attribution header. */
@@ -100,8 +137,10 @@ export function descriptorFor(kind: ProviderKind): ProviderDescriptor {
     auth: catalog.requiresKey ? 'bearer' : 'none',
     capabilities: PROVIDER_CAPABILITIES[kind],
     parameters: {
-      supportsMultipleChoices: exception.supportsMultipleChoices ?? true,
-      supportsPenalties: exception.supportsPenalties ?? true,
+      supportsMultipleChoices: exception.supportsMultipleChoices ?? DEFAULT_PARAMETERS.supportsMultipleChoices,
+      supportsPenalties: exception.supportsPenalties ?? DEFAULT_PARAMETERS.supportsPenalties,
+      supportsStreamUsage: exception.supportsStreamUsage ?? DEFAULT_PARAMETERS.supportsStreamUsage,
+      supportsCacheControl: exception.supportsCacheControl ?? DEFAULT_PARAMETERS.supportsCacheControl,
     },
     extraHeaders: EXTRA_HEADERS[kind] ?? {},
     outboundPolicy,
@@ -136,6 +175,8 @@ export function profileForProvider(provider: ProviderConfig): AdapterProfile {
     extraHeaders: descriptor.extraHeaders,
     supportsSamplingExtras: descriptor.parameters.supportsMultipleChoices,
     supportsPenalties: descriptor.parameters.supportsPenalties,
+    supportsStreamUsage: descriptor.parameters.supportsStreamUsage,
+    supportsCacheControl: descriptor.parameters.supportsCacheControl,
     connectTimeoutMs: descriptor.connectTimeoutMs,
     outboundPolicy: descriptor.outboundPolicy,
   };

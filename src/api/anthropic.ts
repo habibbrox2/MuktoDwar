@@ -39,7 +39,8 @@ import type { GatewayConfig } from '../config/schema.js';
 import { estimateCompletionTokens, estimatePromptTokens, MetricsRecorder } from '../observability/metrics.js';
 import type { RouteClass } from '../observability/metrics.js';
 import { streamAnthropic } from './anthropic-sse.js';
-import { recordFailure } from './routes.js';
+import { recordFailure, reportedUsage } from './routes.js';
+import { countCacheMarkers as countMarkersIn, noteCacheMarkers } from './cache-accounting.js';
 
 /** The API version header Anthropic clients send. Accepted, not required. */
 export const ANTHROPIC_VERSION = '2023-06-01';
@@ -56,7 +57,24 @@ export interface AnthropicRouteDependencies {
  * Request shapes
  * ------------------------------------------------------------------ */
 
-const textBlock = z.object({ type: z.literal('text'), text: z.string() });
+/**
+ * The prompt-cache breakpoint marker.
+ *
+ * Anthropic clients place this on a content block to ask the provider to cache
+ * everything up to that point. The gateway accepts it, then either forwards it
+ * (to a provider that documents honouring it) or strips it and says so — it
+ * never pretends caching happened.
+ */
+const cacheControl = z.object({
+  type: z.literal('ephemeral'),
+  ttl: z.string().max(20).optional(),
+});
+
+const textBlock = z.object({
+  type: z.literal('text'),
+  text: z.string(),
+  cache_control: cacheControl.optional(),
+});
 
 const toolUseBlock = z.object({
   type: z.literal('tool_use'),
@@ -136,14 +154,42 @@ export type MessagesRequest = z.infer<typeof messagesRequestSchema>;
  * Translation: Anthropic → OpenAI
  * ------------------------------------------------------------------ */
 
-/** Flatten an Anthropic `system` field into one string. */
-function systemText(system: MessagesRequest['system']): string {
-  if (system === undefined) return '';
-  if (typeof system === 'string') return system;
-  return system
-    .map((block) => (typeof block.text === 'string' ? block.text : ''))
-    .filter((text) => text.length > 0)
-    .join('\n\n');
+/**
+ * Flatten an Anthropic `system` field.
+ *
+ * A plain string stays a plain string, which keeps the upstream body — and
+ * therefore the cacheable prefix — byte-identical to what it was before
+ * `cache_control` support existed. When the client placed a cache breakpoint on
+ * a block, the blocks are preserved as content parts carrying the marker, so a
+ * provider that honours it receives it and a provider that does not can have it
+ * stripped by the adapter.
+ */
+export function systemContent(system: MessagesRequest['system']): {
+  content: string | Array<Record<string, unknown>>;
+  markers: number;
+} {
+  if (system === undefined) return { content: '', markers: 0 };
+  if (typeof system === 'string') return { content: system, markers: 0 };
+
+  let markers = 0;
+  const blocks = system.filter((block) => typeof block.text === 'string' && block.text.length > 0);
+  const decorated = blocks.filter((block) => (block as { cache_control?: unknown }).cache_control !== undefined);
+  if (decorated.length === 0) {
+    return {
+      content: blocks.map((block) => (block as { text: string }).text).join('\n\n'),
+      markers: 0,
+    };
+  }
+  const parts = blocks.map((block) => {
+    const marker = (block as { cache_control?: unknown }).cache_control;
+    if (marker !== undefined) markers += 1;
+    return {
+      type: 'text',
+      text: (block as { text: string }).text,
+      ...(marker === undefined ? {} : { cache_control: marker }),
+    };
+  });
+  return { content: parts, markers };
 }
 
 /** Render a `tool_result` content field as text for the OpenAI `tool` role. */
@@ -195,8 +241,12 @@ export function mapRequestedModel(
 export function toChatRequest(body: MessagesRequest, config: GatewayConfig): ChatCompletionRequest {
   const messages: ChatCompletionRequest['messages'] = [];
 
-  const system = systemText(body.system);
-  if (system.length > 0) messages.push({ role: 'system', content: system });
+  const system = systemContent(body.system);
+  if (typeof system.content === 'string') {
+    if (system.content.length > 0) messages.push({ role: 'system', content: system.content });
+  } else if (system.content.length > 0) {
+    messages.push({ role: 'system', content: system.content });
+  }
 
   for (const message of body.messages) {
     if (typeof message.content === 'string') {
@@ -205,17 +255,26 @@ export function toChatRequest(body: MessagesRequest, config: GatewayConfig): Cha
     }
 
     const textParts: string[] = [];
+    const textPartsWithMarkers: Array<Record<string, unknown>> = [];
     const imageParts: Array<Record<string, unknown>> = [];
     const toolCalls: Array<Record<string, unknown>> = [];
     const toolResults: Array<{ id: string; text: string }> = [];
 
     for (const block of message.content) {
       switch (block.type) {
-        case 'text':
-          if (typeof (block as { text?: unknown }).text === 'string' && (block as { text: string }).text.length > 0) {
-            textParts.push((block as { text: string }).text);
+        case 'text': {
+          const blockText = (block as { text?: unknown }).text;
+          if (typeof blockText === 'string' && blockText.length > 0) {
+            textParts.push(blockText);
+            const marker = (block as { cache_control?: unknown }).cache_control;
+            textPartsWithMarkers.push({
+              type: 'text',
+              text: blockText,
+              ...(marker === undefined ? {} : { cache_control: marker }),
+            });
           }
           break;
+        }
         case 'image': {
           // The passthrough member of the union keeps `type` wide, so the
           // source is read defensively rather than trusted from inference.
@@ -261,26 +320,43 @@ export function toChatRequest(body: MessagesRequest, config: GatewayConfig): Cha
 
     if (message.role === 'assistant') {
       const content = textParts.join('\n');
+      const decorated = textPartsWithMarkers.some((part) => part.cache_control !== undefined);
       messages.push({
         role: 'assistant',
-        ...(content.length > 0 ? { content } : { content: null }),
+        ...(content.length > 0
+          ? { content: decorated ? textPartsWithMarkers : content }
+          : { content: null }),
         ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
       });
       continue;
     }
 
     if (imageParts.length > 0) {
+      // The text stays one part in the undecorated case, byte-identical to what
+      // this translation produced before markers existed; only a decorated
+      // request needs the parts kept apart.
+      const decorated = textPartsWithMarkers.some((part) => part.cache_control !== undefined);
       messages.push({
         role: 'user',
         content: [
-          ...(textParts.length > 0 ? [{ type: 'text', text: textParts.join('\n') }] : []),
+          ...(textParts.length === 0
+            ? []
+            : decorated
+              ? textPartsWithMarkers
+              : [{ type: 'text', text: textParts.join('\n') }]),
           ...imageParts,
         ],
       });
       continue;
     }
 
-    if (textParts.length > 0) messages.push({ role: 'user', content: textParts.join('\n') });
+    if (textPartsWithMarkers.length > 0) {
+      const decorated = textPartsWithMarkers.some((part) => part.cache_control !== undefined);
+      messages.push({
+        role: 'user',
+        content: decorated ? textPartsWithMarkers : textPartsWithMarkers.map((part) => String(part.text)).join('\n'),
+      });
+    }
   }
 
   // A request that ends in nothing but tool results already produced its
@@ -313,6 +389,16 @@ export function toChatRequest(body: MessagesRequest, config: GatewayConfig): Cha
         }),
     ...(body.tool_choice === undefined ? {} : { tool_choice: toOpenAiToolChoice(body.tool_choice) }),
   } as ChatCompletionRequest;
+}
+
+/**
+ * Count the prompt-cache breakpoints a translated request carries.
+ *
+ * Kept as a thin wrapper over the shared helper so the Anthropic surface and
+ * the OpenAI surface can never disagree about what a marker is.
+ */
+export function countCacheMarkers(request: ChatCompletionRequest): number {
+  return countMarkersIn(request.messages);
 }
 
 /** Translate Anthropic's `tool_choice` into OpenAI's. */
@@ -365,7 +451,14 @@ export interface AnthropicMessage {
   content: AnthropicContentBlock[];
   stop_reason: string | null;
   stop_sequence: string | null;
-  usage: { input_tokens: number; output_tokens: number };
+  usage: {
+    input_tokens: number;
+    output_tokens: number;
+    /** Prompt tokens the provider served from its cache (billed cheaper). */
+    cache_read_input_tokens?: number;
+    /** Prompt tokens the provider wrote into its cache this turn. */
+    cache_creation_input_tokens?: number;
+  };
 }
 
 /**
@@ -403,7 +496,11 @@ export function toAnthropicResponse(
       message?: { content?: unknown; tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }> };
       finish_reason?: unknown;
     }>;
-    usage?: { prompt_tokens?: number; completion_tokens?: number };
+    usage?: {
+      prompt_tokens?: number;
+      completion_tokens?: number;
+      prompt_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
+    };
   };
 
   const choice = body.choices?.[0];
@@ -442,9 +539,20 @@ export function toAnthropicResponse(
     usage: {
       input_tokens: typeof body.usage?.prompt_tokens === 'number' ? body.usage.prompt_tokens : inputTokens,
       output_tokens: outputTokens,
+      ...(typeof body.usage?.prompt_tokens_details?.cached_tokens === 'number'
+        ? { cache_read_input_tokens: body.usage.prompt_tokens_details.cached_tokens }
+        : {}),
+      ...(typeof body.usage?.prompt_tokens_details?.cache_write_tokens === 'number'
+        ? { cache_creation_input_tokens: body.usage.prompt_tokens_details.cache_write_tokens }
+        : {}),
     },
   };
 }
+
+// The OpenAI surface uses the same accounting; both re-export one
+// implementation so a marker is never counted by two different rules.
+export { noteCacheMarkers } from './cache-accounting.js';
+export type { CacheMarkerOutcome } from './cache-accounting.js';
 
 /* ------------------------------------------------------------------ *
  * Errors
@@ -526,6 +634,7 @@ export async function registerAnthropicRoutes(
     const body = parsed.data;
     const config = deps.getConfig();
     const chatRequest = toChatRequest(body, config);
+    const cacheMarkers = countCacheMarkers(chatRequest);
     const router = deps.getRouter();
     const streaming = body.stream === true;
     const requestSignal = request.raw.signal ?? new AbortController().signal;
@@ -542,12 +651,14 @@ export async function registerAnthropicRoutes(
         });
         reply.header('x-muktodwar-route', `${candidate.provider.id}/${candidate.model.id}`);
         reply.header('x-muktodwar-attempts', String(trace.attempts.length + 1));
+        noteCacheMarkers(deps, candidate.provider.kind, cacheMarkers, reply);
         const outcome = await streamAnthropic(reply, result, {
           signal: requestSignal,
           idleTimeoutMs: config.gateway.streamIdleTimeoutMs,
           model: candidate.model.id,
           inputTokens,
         });
+        const streamed = outcome.usage;
         deps.metrics.record({
           route,
           requestedModel: body.model,
@@ -560,7 +671,15 @@ export async function registerAnthropicRoutes(
           latencyMs: Date.now() - startedAt,
           attempts: trace.attempts.length + 1,
           decision: trace.decision,
-          estimatedPromptTokens: inputTokens,
+          usageReported: streamed !== undefined,
+          ...(streamed?.prompt === undefined
+            ? { estimatedPromptTokens: inputTokens }
+            : { reportedPromptTokens: streamed.prompt }),
+          ...(streamed?.completion === undefined
+            ? { estimatedCompletionTokens: Math.ceil(outcome.textBytes / 4) }
+            : { reportedCompletionTokens: streamed.completion }),
+          ...(streamed?.cached === undefined ? {} : { reportedCachedPromptTokens: streamed.cached }),
+          ...(streamed?.cacheWrite === undefined ? {} : { reportedCacheWriteTokens: streamed.cacheWrite }),
           autoRouted: trace.auto,
           ...(outcome.failed ? { errorCategory: 'stream_interrupted' } : {}),
         });
@@ -574,6 +693,8 @@ export async function registerAnthropicRoutes(
       const message = toAnthropicResponse(result.body, candidate.model.id, inputTokens);
       reply.header('x-muktodwar-route', `${candidate.provider.id}/${candidate.model.id}`);
       reply.header('x-muktodwar-attempts', String(trace.attempts.length + 1));
+      noteCacheMarkers(deps, candidate.provider.kind, cacheMarkers, reply);
+      const usage = reportedUsage(result.body);
       deps.metrics.record({
         route,
         requestedModel: body.model,
@@ -586,8 +707,13 @@ export async function registerAnthropicRoutes(
         latencyMs: Date.now() - startedAt,
         attempts: trace.attempts.length + 1,
         decision: trace.decision,
-        estimatedPromptTokens: inputTokens,
-        estimatedCompletionTokens: message.usage.output_tokens,
+        usageReported: usage.reported,
+        ...(usage.prompt === undefined ? { estimatedPromptTokens: inputTokens } : { reportedPromptTokens: usage.prompt }),
+        ...(usage.completion === undefined
+          ? { estimatedCompletionTokens: message.usage.output_tokens }
+          : { reportedCompletionTokens: usage.completion }),
+        ...(usage.cached === undefined ? {} : { reportedCachedPromptTokens: usage.cached }),
+        ...(usage.cacheWrite === undefined ? {} : { reportedCacheWriteTokens: usage.cacheWrite }),
         autoRouted: trace.auto,
       });
       reply.send(message);
