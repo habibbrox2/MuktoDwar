@@ -110,7 +110,7 @@ The `verified` flag means *"confirmed free on 2026-10-21"*. It never means *"wil
 - **Correction (2026-10-21):** the earlier list carried `iling-3.1-flash` and `iling-3.0-tiny`. Those ids do not exist on Requesty; the catalogue says `ling-3.0-tiny`. `laguna-m.1` and `laguna-xs.2` are marked deprecated upstream, so they are no longer shipped.
 - **Streaming:** Yes (SSE documented).
 - **Free-tier limits:** **200 requests per day**, `$0` per token.
-- **Caveats:** Requesty routes through a managed provider policy, so the same model id may be served by different upstreams over time. `stream_options: {"include_usage": true}` is required to receive the final usage/cost chunk.
+- **Caveats:** Requesty routes through a managed provider policy, so the same model id may be served by different upstreams over time. `stream_options: {"include_usage": true}` is required to receive the final usage/cost chunk — the gateway sends it automatically for this provider, so streamed turns are measured rather than estimated.
 - **Docs:** <https://docs.requesty.ai/quickstart>, <https://www.requesty.ai/models/free>
 
 ### Ollama (local)
@@ -162,6 +162,7 @@ The `verified` flag means *"confirmed free on 2026-10-21"*. It never means *"wil
 - **Paid-fallback protection:** the gateway disables provider-side fallback for this gateway.
 - **Free-tier limits:** **20 requests per minute and 50 per day**, rising to 1,000 per day once the account has bought at least $10 of credits. Failed attempts count towards the daily cap, and a negative balance blocks free models until credits are added.
 - **Attribution headers sent:** `HTTP-Referer: http://localhost:8787`, `X-Title: Local AI Gateway` (asserted by a test).
+- **Prompt caching:** the one shipped provider that documents honouring Anthropic-style `cache_control` inside an OpenAI-shaped body, and it reports `prompt_tokens_details.cached_tokens`. The gateway therefore forwards markers here (and only here) instead of stripping them; see *Prompt caching: who actually caches* below.
 - **Docs:** <https://openrouter.ai/docs/guides/routing/model-variants/free>
 
 
@@ -270,6 +271,45 @@ These were checked and **excluded**. Do not add them expecting free inference.
 | **Alibaba DashScope / Model Studio** | Real free quota (1M tokens, 90 days, no purchase) but it is **new-user-only, Beijing-region-only, and the endpoint is workspace-specific** (`https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`), so there is no static base URL to ship. | <https://help.aliyun.com/zh/model-studio/new-free-quota> |
 | **Vercel AI Gateway** | $5/month free credit documented, but no-card signup and the exact eligible model ids are unconfirmed. | <https://vercel.com/docs/ai-gateway/pricing> |
 | **Novita, Chutes, LunarLink/Reflection, Dynosaur, PiAPI, Corvi, NCompass, ShenTu/AgentRouter** | No sufficient official documentation found for free tier, endpoint, model id, or limits. | — |
+
+---
+
+## Prompt caching: who actually caches
+
+Prompt caching is the single largest lever on the cost of a long session, and it
+is also the place where a gateway is most tempted to overstate what it can do.
+The rule here is simple: **the gateway forwards what a provider documents and
+reports what the provider measured. It never claims a cache hit the provider did
+not serve.**
+
+| Provider (as shipped) | How caching works | `cache_control` in an OpenAI-shaped body |
+|---|---|---|
+| Anthropic | explicit breakpoints; `cache_creation_input_tokens` / `cache_read_input_tokens` | n/a — there is no Anthropic upstream kind; `/v1/messages` is a client-facing surface only |
+| OpenAI-direct providers | implicit; automatic prefix cache, nothing to send | not documented |
+| Google Gemini | implicit since 2.5, plus explicit `cachedContents` objects | not documented |
+| OpenRouter | implicit on most providers **and** honours `cache_control` per message for Anthropic/Alibaba models; sticky routing per conversation | **honoured** |
+| Groq, SambaNova, Kilo, ZenMux, Requesty, AnyAPI, BazaarLink, OpenCode, Cloudflare | whatever the underlying provider does; nothing documented at the router layer | not honoured — markers stripped |
+| Ollama / LM Studio (local) | the runtime's own KV cache; no billing involved | not honoured — markers stripped |
+
+Consequences that the console makes visible:
+
+- A `cache_control` marker sent to any provider except OpenRouter is **removed**
+  before the request leaves the machine, because an unknown field inside a
+  content part can reject the entire request. The request is byte-identical to
+  one that never carried the marker, so nothing about the cacheable prefix
+  changes.
+- `/admin/analytics` reports `tokens.cached.read` / `.write` **only** from
+  provider-reported figures, and `tokens.droppedCacheMarkers` for breakpoints the
+  serving provider could not honour. A non-zero drop count is the honest
+  explanation for a bill that did not go down.
+- `stream_options.include_usage` is requested only where the provider documents
+  it (Requesty today) or where the client asked explicitly; otherwise token
+  counts are labelled *estimated* rather than presented as measured.
+
+What this gateway cannot do, and does not pretend to do: it cannot make a
+provider cache a prefix the provider does not cache, and it cannot reconstruct
+an Anthropic `thinking` block for a non-Anthropic upstream — those blocks are
+signed, so forwarding them would either be rejected or mislead the client.
 
 ---
 

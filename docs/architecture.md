@@ -170,6 +170,10 @@ Two sinks, one rule: **no content, ever**.
   identifiers, error classes) and a 50-entry routing ring. Token usage is kept
   as two separate totals — provider-reported and character-estimated — because
   summing an estimate with a measurement produces a number that is neither.
+  Prompt-cache traffic (`tokens.cached.read` / `.write`) is only ever the
+  provider's own figure, and `tokens.droppedCacheMarkers` counts the client
+  breakpoints the serving provider could not honour, so "why is caching not
+  saving anything" has an answer in the snapshot rather than in a guess.
 - `logging.ts` keeps a redacted, buffered, size-capped file log beside an
   unredacted terminal stream. The terminal is for the operator watching it; the
   file is for the bug report they will paste into an issue.

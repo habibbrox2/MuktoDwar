@@ -52,7 +52,7 @@ npm run brand:build
 - 📡 **Streaming** — SSE with backpressure, streamed straight through without buffering the upstream response.
 - 🧰 **Runs coding harnesses** — Claude Code speaks the Anthropic Messages API, which the gateway serves at `POST /v1/messages` and translates onto the free allowlist; Codex CLI, OpenCode, Cline and Continue use the OpenAI surface. The console's **Harnesses** tab generates each setup with your port and token. See [docs/harnesses.md](docs/harnesses.md).
 - 🧭 **Transparent routing** — `X-MuktoDwar-Route` on every response, and `GET /admin/routing/explain` lists every candidate with its score and every rejected one with the reason.
-- 📊 **Local analytics** — requests, outcomes, latency and routing decisions, with estimated and provider-reported tokens kept apart. No prompt or response text is retained.
+- 📊 **Local analytics** — requests, outcomes, latency and routing decisions, with estimated and provider-reported tokens kept apart, cached prompt tokens where a provider reports them, and a count of cache breakpoints the serving provider could not honour. No prompt or response text is retained.
 - 🩺 **Provider diagnostics** — one bounded model listing per provider: URL policy, credential, reachability, model visibility. Spends no prompt tokens.
 - 🎨 **Themeable console** — dark and light, keyboard reachable, reduced-motion aware, no remote assets.
 - 🧪 **Tested** — 319 tests: unit, integration, security, routing, streaming, configuration, analytics, transfer, redaction. Provider calls are stubbed; no test spends a real credit.

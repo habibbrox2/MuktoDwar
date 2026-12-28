@@ -32,6 +32,21 @@ export interface AdapterProfile {
   readonly supportsSamplingExtras: boolean;
   /** SambaNova ignores presence/frequency penalties. */
   readonly supportsPenalties: boolean;
+  /**
+   * Whether `stream_options: {include_usage: true}` may be sent.
+   *
+   * When true, a streamed request asks for the final usage chunk, so token
+   * accounting is measured rather than estimated.
+   */
+  readonly supportsStreamUsage?: boolean;
+  /**
+   * Whether Anthropic-style `cache_control` markers may be forwarded.
+   *
+   * When false, markers are stripped before the body is built. They are
+   * meaningless to a provider that does not understand them, and an unknown
+   * field inside a content part can reject the whole request.
+   */
+  readonly supportsCacheControl?: boolean;
   /** Maximum time to wait for upstream response headers. */
   readonly connectTimeoutMs: number;
   /** Default model when request does not specify one. */
@@ -52,16 +67,66 @@ const DEFAULT_TIMEOUT_MS = 120_000;
 /** Hard cap on a single upstream error body we will read. */
 const MAX_ERROR_BODY_BYTES = 8 * 1024;
 
+/**
+ * Remove `cache_control` markers from a message list.
+ *
+ * A content-part array that carried markers and is now plain text is collapsed
+ * back into a single string, so a request without markers produces exactly the
+ * body it produced before this translation existed. Stable bytes matter: a
+ * prompt cache is keyed on the exact prefix, and re-shaping the body for every
+ * provider would make a cache hit impossible.
+ */
+export function stripCacheControl(messages: ChatCompletionRequest['messages']): {
+  messages: ChatCompletionRequest['messages'];
+  removed: number;
+} {
+  let removed = 0;
+  const cleaned = messages.map((message) => {
+    if (!Array.isArray(message.content)) return message;
+    let lostMarkers = false;
+    const parts = message.content.map((part) => {
+      if (!part || typeof part !== 'object' || !('cache_control' in part)) return part;
+      lostMarkers = true;
+      removed += 1;
+      const { cache_control: _dropped, ...rest } = part as Record<string, unknown> & { cache_control?: unknown };
+      return rest;
+    });
+    if (!lostMarkers) return message;
+    const textOnly = parts.every((part) => (part as { type?: unknown }).type === 'text');
+    if (textOnly) {
+      const text = parts.map((part) => String((part as { text?: unknown }).text ?? '')).join('\n');
+      return { ...message, content: text };
+    }
+    return { ...message, content: parts };
+  });
+  // Nothing to strip: hand back the original array so a marker-free request is
+  // byte-identical to what it was before this translation existed.
+  return removed === 0 ? { messages, removed } : { messages: cleaned, removed };
+}
+
 /** Build the request body for an upstream chat completion. */
-function buildUpstreamBody(
+export function buildUpstreamBody(
   request: ChatCompletionRequest,
   profile: AdapterProfile,
 ): Record<string, unknown> {
+  const stream = request.stream ?? false;
   const body: Record<string, unknown> = {
     model: request.model,
-    messages: request.messages,
-    stream: request.stream ?? false,
+    messages:
+      profile.supportsCacheControl === true
+        ? request.messages
+        : stripCacheControl(request.messages).messages,
+    stream,
   };
+
+  // Ask for the final usage chunk where the provider is documented to support
+  // it, so a streamed turn reports measured tokens instead of an estimate.
+  // A client that said explicitly wins either way — including an explicit
+  // `false`, which must not be overridden by a provider default.
+  if (stream) {
+    const includeUsage = request.stream_options?.include_usage ?? profile.supportsStreamUsage === true;
+    if (includeUsage) body.stream_options = { include_usage: true };
+  }
 
   if (request.temperature !== undefined) body.temperature = request.temperature;
   if (request.top_p !== undefined) body.top_p = request.top_p;

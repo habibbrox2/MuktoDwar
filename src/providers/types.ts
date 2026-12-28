@@ -37,6 +37,15 @@ export interface ChatCompletionRequest {
   tool_choice?: unknown;
   response_format?: Record<string, unknown>;
   user?: string;
+  /**
+   * OpenAI's streaming usage switch.
+   *
+   * When `include_usage` is true the provider sends one extra chunk carrying
+   * `usage`, which the gateway forwards untouched. The gateway also sets this
+   * itself for providers whose documentation says the field is understood, so
+   * streamed turns can be measured rather than estimated.
+   */
+  stream_options?: { include_usage?: boolean };
 }
 
 /** A non-streaming chat completion. */

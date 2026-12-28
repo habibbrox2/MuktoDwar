@@ -43,13 +43,17 @@ function completionBody(content = 'hello'): string {
   });
 }
 
-let fetchCalls: Array<{ url: string; headers: Record<string, string> }> = [];
+let fetchCalls: Array<{ url: string; headers: Record<string, string>; body?: string }> = [];
 
 function stubFetch(responses: Array<Response | (() => Response)>): void {
   fetchCalls = [];
   let index = 0;
   vi.stubGlobal('fetch', async (url: string | URL, init?: RequestInit) => {
-    fetchCalls.push({ url: String(url), headers: (init?.headers ?? {}) as Record<string, string> });
+    fetchCalls.push({
+      url: String(url),
+      headers: (init?.headers ?? {}) as Record<string, string>,
+      ...(typeof init?.body === 'string' ? { body: init.body } : {}),
+    });
     const next = responses[Math.min(index, responses.length - 1)];
     index += 1;
     if (next === undefined) throw new Error('no stubbed response');
@@ -351,6 +355,128 @@ describe('public API', () => {
       expect(response.payload).toContain('data:');
       expect(response.payload).toContain('data: [DONE]');
       expect(fetchCalls[0]?.headers.accept).toBe('text/event-stream');
+      // A hijacked stream still has to carry the headers set before it: the
+      // route a harness reads is not optional just because the body is a stream.
+      expect(response.headers['x-muktodwar-route']).toContain('p1/model-a');
+    });
+
+    it('accounts for the usage a stream reports, including cache reads', async () => {
+      const { ctx } = await buildConfiguredApp([provider({ id: 'p1' })]);
+      stubFetch([
+        new Response(
+          'data: {"id":"1","choices":[{"delta":{"content":"Hi"},"index":0,"finish_reason":null}]}\n\n' +
+            'data: {"id":"1","choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":5,' +
+            '"prompt_tokens_details":{"cached_tokens":1024}}}\n\n' +
+            'data: [DONE]\n\n',
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        ),
+      ]);
+
+      const response = await ctx.app.app.inject({
+        method: 'POST',
+        url: '/v1/chat/completions',
+        headers: authHeaders,
+        payload: { model: 'model-a', messages: [{ role: 'user', content: 'hi' }], stream: true },
+      });
+      expect(response.statusCode).toBe(200);
+
+      const analytics = await ctx.app.app.inject({ method: 'GET', url: '/admin/analytics', headers: adminHeaders });
+      const tokens = (analytics.json() as { tokens: Record<string, unknown> }).tokens as {
+        reported: { prompt: number; completion: number };
+        cached: { read: number };
+        reportedRequests: number;
+        estimatedRequests: number;
+      };
+      expect(tokens.reported).toMatchObject({ prompt: 1200, completion: 5 });
+      expect(tokens.cached.read).toBe(1024);
+      expect(tokens.reportedRequests).toBe(1);
+      expect(tokens.estimatedRequests).toBe(0);
+    });
+
+    it('does not send stream_options to a provider that is not documented to accept it', async () => {
+      const { ctx } = await buildConfiguredApp([provider({ id: 'p1' })]);
+      stubFetch([
+        new Response('data: {"id":"1","choices":[{"delta":{"content":"Hi"},"index":0}]}\n\ndata: [DONE]\n\n', {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+      ]);
+
+      await ctx.app.app.inject({
+        method: 'POST',
+        url: '/v1/chat/completions',
+        headers: authHeaders,
+        payload: { model: 'model-a', messages: [{ role: 'user', content: 'hi' }], stream: true },
+      });
+
+      const body = JSON.parse(fetchCalls[0]?.body ?? '{}') as Record<string, unknown>;
+      expect(body.stream_options).toBeUndefined();
+    });
+
+    it('strips cache_control for a provider that cannot honour it, and reports the drop', async () => {
+      const { ctx } = await buildConfiguredApp([provider({ id: 'p1' })]);
+      await ctx.secrets.set('admin-token', 'admin-token', ADMIN_TOKEN);
+      stubFetch([
+        new Response('data: {"id":"1","choices":[{"delta":{"content":"Hi"},"index":0}]}\n\ndata: [DONE]\n\n', {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+      ]);
+
+      const response = await ctx.app.app.inject({
+        method: 'POST',
+        url: '/v1/chat/completions',
+        headers: authHeaders,
+        payload: {
+          model: 'model-a',
+          stream: true,
+          messages: [
+            {
+              role: 'system',
+              content: [{ type: 'text', text: 'rules', cache_control: { type: 'ephemeral' } }],
+            },
+            { role: 'user', content: 'hi' },
+          ],
+        },
+      });
+
+      expect(response.headers['x-muktodwar-cache-control']).toBe('dropped');
+      const body = JSON.parse(fetchCalls[0]?.body ?? '{}') as { messages?: unknown };
+      expect(JSON.stringify(body.messages)).not.toContain('cache_control');
+
+      const analytics = await ctx.app.app.inject({ method: 'GET', url: '/admin/analytics', headers: adminHeaders });
+      expect((analytics.json() as { tokens: { droppedCacheMarkers: number } }).tokens.droppedCacheMarkers).toBe(1);
+    });
+
+    it('forwards cache_control to the one provider documented to honour it', async () => {
+      const { ctx } = await buildConfiguredApp([provider({ id: 'p1', kind: 'openrouter' })]);
+      stubFetch([
+        new Response('data: {"id":"1","choices":[{"delta":{"content":"Hi"},"index":0}]}\n\ndata: [DONE]\n\n', {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+      ]);
+
+      const response = await ctx.app.app.inject({
+        method: 'POST',
+        url: '/v1/chat/completions',
+        headers: authHeaders,
+        payload: {
+          model: 'model-a',
+          stream: true,
+          messages: [
+            {
+              role: 'system',
+              content: [{ type: 'text', text: 'rules', cache_control: { type: 'ephemeral' } }],
+            },
+            { role: 'user', content: 'hi' },
+          ],
+        },
+      });
+
+      expect(response.headers['x-muktodwar-cache-control']).toBe('forwarded');
+      const body = JSON.parse(fetchCalls[0]?.body ?? '{}') as { messages?: unknown };
+      expect(JSON.stringify(body.messages)).toContain('cache_control');
     });
 
     it('rejects a streaming request with no token', async () => {

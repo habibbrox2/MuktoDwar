@@ -31,6 +31,14 @@ export interface SseOptions {
   readonly idleTimeoutMs: number;
 }
 
+/** Token accounting a stream carried, when the provider sent one. */
+export interface StreamUsage {
+  readonly prompt?: number | undefined;
+  readonly completion?: number | undefined;
+  readonly cached?: number | undefined;
+  readonly cacheWrite?: number | undefined;
+}
+
 /** What the passthrough observed, for metrics. */
 export interface SseOutcome {
   readonly chunks: number;
@@ -39,6 +47,56 @@ export interface SseOutcome {
   readonly failed: boolean;
   /** True when the stream ended because the client went away. */
   readonly aborted: boolean;
+  /**
+   * The provider's `usage` block, when the stream carried one.
+   *
+   * Providers that support `stream_options.include_usage` send it in a final
+   * chunk; some send it unobtrusively in the last content chunk. Both are
+   * captured, so a streamed turn reports measured tokens whenever the provider
+   * measured them.
+   */
+  readonly usage?: StreamUsage | undefined;
+}
+
+/**
+ * Read a `usage` block out of one `data:` line.
+ *
+ * Deliberately narrow: it reads numbers and drops everything else, so nothing
+ * a provider puts in a chunk can reach the log or the metrics snapshot as text.
+ */
+export function usageFromLine(line: string): StreamUsage | null {
+  if (!line.includes('"usage"')) return null;
+  const start = line.indexOf('data:');
+  if (start < 0) return null;
+  const payload = line.slice(start + 5).trim();
+  if (payload.length === 0 || payload === '[DONE]') return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const usage = (parsed as { usage?: unknown }).usage;
+  if (!usage || typeof usage !== 'object') return null;
+  const raw = usage as {
+    prompt_tokens?: unknown;
+    completion_tokens?: unknown;
+    prompt_tokens_details?: { cached_tokens?: unknown; cache_write_tokens?: unknown };
+  };
+  const trim = (value: unknown): number | undefined =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
+  const prompt = trim(raw.prompt_tokens);
+  const completion = trim(raw.completion_tokens);
+  const cached = trim(raw.prompt_tokens_details?.cached_tokens);
+  const cacheWrite = trim(raw.prompt_tokens_details?.cache_write_tokens);
+  const result: StreamUsage = {
+    ...(prompt === undefined ? {} : { prompt }),
+    ...(completion === undefined ? {} : { completion }),
+    ...(cached === undefined ? {} : { cached }),
+    ...(cacheWrite === undefined ? {} : { cacheWrite }),
+  };
+  return Object.keys(result).length === 0 ? null : result;
 }
 
 /** The sentinel OpenAI clients stop at. */
@@ -88,6 +146,22 @@ function withIdleTimeout<T>(
   });
 }
 
+/**
+ * Headers Fastify was given before the stream hijacked the socket.
+ *
+ * `reply.hijack()` plus `reply.raw.writeHead()` bypasses Fastify's own header
+ * writing, so anything set with `reply.header()` — the served route, the cache
+ * accounting — would otherwise be silently dropped exactly on the streaming
+ * path, which is the path a coding harness uses.
+ */
+export function pendingHeaders(reply: FastifyReply): Record<string, string | number | string[]> {
+  const headers: Record<string, string | number | string[]> = {};
+  for (const [name, value] of Object.entries(reply.getHeaders())) {
+    if (value !== undefined) headers[name] = value;
+  }
+  return headers;
+}
+
 /** Forward an upstream SSE stream to the client. */
 export async function streamSse(
   reply: FastifyReply,
@@ -96,8 +170,10 @@ export async function streamSse(
 ): Promise<SseOutcome> {
   // Hijack before writing, so Fastify hands over the raw socket and does
   // not try to serialise a reply body of its own.
+  const inherited = pendingHeaders(reply);
   reply.hijack();
   reply.raw.writeHead(200, {
+    ...inherited,
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache, no-transform',
     connection: 'keep-alive',
@@ -114,6 +190,7 @@ export async function streamSse(
   let sawDone = false;
   let failed = false;
   let aborted = false;
+  let usage: StreamUsage | undefined;
 
   const iterator = source.body[Symbol.asyncIterator]();
 
@@ -157,6 +234,12 @@ export async function streamSse(
         const chunk = pending.slice(0, boundary + 1);
         pending = pending.slice(boundary + 1);
         if (chunk.includes('data: [DONE]')) sawDone = true;
+        // Read usage before forwarding, so the metric reflects what the client
+        // was told rather than what the gateway hoped.
+        for (const line of chunk.split('\n')) {
+          const found = usageFromLine(line);
+          if (found !== null) usage = { ...usage, ...found };
+        }
         if (!write(chunk)) await waitForDrain(reply.raw);
       }
     }
@@ -183,5 +266,5 @@ export async function streamSse(
     source.dispose();
   }
 
-  return { chunks, bytes, failed, aborted };
+  return { chunks, bytes, failed, aborted, ...(usage === undefined ? {} : { usage }) };
 }

@@ -89,6 +89,10 @@ Response headers:
 | --- | --- |
 | `X-MuktoDwar-Route` | `provider-id/model-id` that served the request |
 | `X-RateLimit-Limit` / `-Remaining` / `-Reset` | the `/v1` bucket |
+| `x-muktodwar-cache-control` | `forwarded` or `dropped` — present only when the request carried `cache_control` markers |
+
+These headers are set on streamed responses too: the stream hijacks the socket,
+and the headers already on the reply are written with it rather than lost.
 
 Streaming (`"stream": true`) returns `text/event-stream` with `data:` frames,
 `[DONE]` exactly once, `X-Accel-Buffering: no`, and no buffering in the
@@ -98,6 +102,19 @@ Parameters a provider cannot honour are dropped rather than forwarded: Groq and
 SambaNova reject `n > 1` and penalties, so the registry's parameter policy omits
 them per provider. What the client sent is never silently *changed* — only
 unsupported keys are removed.
+
+**Measured tokens.** `stream_options: { "include_usage": true }` is accepted and
+forwarded. The gateway also sets it itself for providers whose documentation
+says the final usage chunk is understood (currently Requesty), so a streamed
+turn is billed against measured counts where that is possible. Everywhere else
+the stream carries no usage and analytics says the figure was *estimated*.
+
+**Prompt-cache markers.** A `cache_control` marker inside a content part is
+forwarded only to a provider documented to honour it inside an OpenAI-shaped
+body (currently OpenRouter); for every other provider the marker is stripped
+before the request leaves the machine — an unknown field in a content part can
+reject the whole request — and the drop is counted in analytics. The gateway
+cannot create cache hits a provider does not offer.
 
 ### `POST /v1/embeddings`
 
@@ -177,8 +194,31 @@ widen the allowlist or reach a paid model.
 
 **Blocks.** `text`, `image` (base64 → data URL), `tool_use` (→ assistant
 `tool_calls`) and `tool_result` (→ `role: "tool"`) are translated.
-`thinking`, `redacted_thinking`, `document` and prompt-cache markers are
-dropped rather than rejected, so a session keeps running.
+`thinking`, `redacted_thinking` and `document` are dropped rather than
+rejected, so a session keeps running. See *Prompt caching* below for
+`cache_control`.
+
+**Prompt caching.** The Messages surface is where `cache_control` breakpoints
+actually arrive, because that is what Claude Code sends. Each marker is
+forwarded or stripped according to the serving provider:
+
+| Header | Meaning |
+| --- | --- |
+| `x-muktodwar-cache-control: forwarded` | the provider documents honouring `cache_control`; the marker was sent |
+| `x-muktodwar-cache-control: dropped` | the provider cannot honour it; the marker was removed and counted |
+| *(absent)* | the request carried no markers |
+
+Only OpenRouter documents honouring `cache_control` inside an OpenAI-shaped body
+today, so a Claude Code session served by Groq, Gemini or a local model will show
+`dropped` and a rising **dropped cache markers** figure in analytics. That is
+the honest answer: the gateway cannot make a provider cache a prefix it does not
+cache. A request that carried no markers is byte-identical to what it was before
+this translation existed, which is what keeps a cacheable prefix stable.
+
+When a provider reports cache traffic, it reaches the response: `usage` gains
+`cache_read_input_tokens` (served from cache) and `cache_creation_input_tokens`
+(written into it), and the same numbers appear in analytics under
+`tokens.cached`.
 
 **Streaming.** `"stream": true` emits Anthropic events, in order, with exactly
 one `message_stop`:
@@ -307,7 +347,10 @@ This route answers "why did that go there?" without spending a prompt token.
               "cancelledRequests": 0, "autoRoutedRequests": 31 },
   "tokens": { "reported": { "prompt": 1200, "completion": 800, "total": 2000 },
               "estimated": { "prompt": 1310, "completion": 790, "total": 2100 },
-              "note": "Estimated totals are derived from character counts…" },
+              "cached": { "read": 4096, "write": 0 },
+              "reportedRequests": 35, "estimatedRequests": 7,
+              "droppedCacheMarkers": 12,
+              "note": "Reported totals come from the provider usage block…" },
   "routes": { "chat": 40, "embeddings": 2 },
   "outcomes": { "success": 40, "routing_error": 2 },
   "errorCategories": { "all_attempts_failed": 1, "upstream_timeout": 1 },
@@ -333,6 +376,19 @@ message is **not** copied into analytics.
 The figures are held in memory, bounded (the last 50 decisions, at most 40
 distinct error classes), and contain **no prompt or response text**. Estimated
 and reported tokens are never summed together.
+
+- `tokens.reported` — summed from provider `usage` blocks.
+- `tokens.estimated` — derived from character counts, never mixed with the above.
+- `tokens.cached.read` / `.write` — prompt tokens a provider reported as served
+  from, or written into, its own prompt cache. Zero when no provider reported any.
+- `tokens.reportedRequests` / `.estimatedRequests` — how many successful turns
+  had measured tokens versus guessed ones (failures and cancellations are not
+  classified either way). A high estimated share means the route is
+  going to providers that do not return usage, or that the stream ended before
+  the usage chunk arrived.
+- `tokens.droppedCacheMarkers` — client cache breakpoints the serving provider
+  could not honour. Non-zero means caching is off for that route, by the
+  provider's limitation rather than the gateway's choice.
 
 ### Diagnostics
 
